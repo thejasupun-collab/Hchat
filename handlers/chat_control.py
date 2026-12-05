@@ -6,6 +6,7 @@ import logging
 
 from aiogram import Router
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from database import Database
@@ -17,15 +18,22 @@ router = Router(name="chat_control")
 
 
 @router.message(Command("stop"))
-async def cmd_stop(message: Message, session, db: Database, lang: str) -> None:
+async def cmd_stop(
+    message: Message, session, state: FSMContext, db: Database, lang: str
+) -> None:
     user = await matching.get_user(session, message.from_user.id)
     if user is None:
         await message.answer(t(lang, "normal.need_start"))
         return
 
+    # Always clear FSM state first.
+    await state.clear()
+
+    # Always dequeue from MatchQueue regardless of active chat status.
+    await matching.dequeue(session, user.id)
+
     chat = await matching.get_active_chat(session, user.id)
     if chat is None:
-        await matching.dequeue(session, user.id)
         await message.answer(t(lang, "chat.none"))
         return
 
@@ -36,13 +44,21 @@ async def cmd_stop(message: Message, session, db: Database, lang: str) -> None:
 
 
 @router.message(Command("next"))
-async def cmd_next(message: Message, session, db: Database, lang: str) -> None:
+async def cmd_next(
+    message: Message, session, state: FSMContext, db: Database, lang: str
+) -> None:
     from handlers.normal_chat import start_normal_search
+
+    # Always clear FSM state so a stuck state never blocks the next action.
+    await state.clear()
 
     user = await matching.get_user(session, message.from_user.id)
     if user is None:
         await message.answer(t(lang, "normal.need_start"))
         return
+
+    # Always dequeue first (covers the case where user was in queue but not in chat).
+    await matching.dequeue(session, user.id)
 
     chat = await matching.get_active_chat(session, user.id)
     if chat is not None:

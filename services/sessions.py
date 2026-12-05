@@ -136,6 +136,13 @@ async def end_chat(db: Database, chat_id: int, reason: str) -> Optional[Chat]:
             else:
                 user.status = STATUS_OFFLINE
 
+        # Also remove both users from the MatchQueue to prevent stale queue entries.
+        await session.execute(
+            delete(MatchQueue).where(
+                MatchQueue.user_id.in_([chat.guy_id, chat.girl_id])
+            )
+        )
+
         await session.commit()
         await session.refresh(chat)
         return chat

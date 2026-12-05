@@ -33,7 +33,7 @@ from models import (
     User,
     utcnow,
 )
-from services import adult_flow, matching, payments, stats
+from services import adult_flow, matching, payments, sessions, stats
 from services.i18n import t
 from services.notify import notify
 from services.notify import notify_admins
@@ -86,11 +86,18 @@ async def cb_adult_chat(
 ) -> None:
     from handlers.start import get_or_create_user
 
+    # Clear any stuck FSM state first.
+    await state.clear()
+
     user = await get_or_create_user(session, callback.from_user)
 
-    if await matching.get_active_chat(session, user.id) is not None:
+    # Auto-close any existing active chat so user can start a new search.
+    active = await matching.get_active_chat(session, user.id)
+    if active is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
-        return
+        ended = await sessions.end_chat(db, active.id, "stop")
+        if ended is not None:
+            await sessions.announce_end(callback.bot, db, ended, reason="stop")
 
     await callback.answer()
     snapshot = await stats.entry_snapshot(session, user)
@@ -110,14 +117,19 @@ async def cb_adult_chat(
 
 @router.callback_query(F.data == "adult:continue")
 async def cb_adult_continue(
-    callback: CallbackQuery, session, state: FSMContext, lang: str
+    callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
 ) -> None:
     from handlers.start import get_or_create_user
 
+    await state.clear()
+
     user = await get_or_create_user(session, callback.from_user)
-    if await matching.get_active_chat(session, user.id) is not None:
+    active = await matching.get_active_chat(session, user.id)
+    if active is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
-        return
+        ended = await sessions.end_chat(db, active.id, "stop")
+        if ended is not None:
+            await sessions.announce_end(callback.bot, db, ended, reason="stop")
 
     await callback.answer()
 

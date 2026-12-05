@@ -6,11 +6,12 @@ import asyncio
 import logging
 
 from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
 from database import Database
 from models import CHAT_NORMAL, User
-from services import matching
+from services import matching, sessions
 from services.i18n import t
 from services.notify import notify
 from services.settings import runtime
@@ -70,11 +71,12 @@ async def start_normal_search(
     here (that flag only drives the 18+ host pool), so any waiter is a valid
     partner.
     """
-    # 1. Already in a chat? Never queue a second time.
+    # 1. Already in a chat? Auto-close the old chat so the user can search again.
     active = await matching.get_active_chat(session, user.id)
     if active is not None:
-        await notify(bot, user.telegram_id, t(lang, "normal.already_in_chat"))
-        return False
+        ended = await sessions.end_chat(db, active.id, "stop")
+        if ended is not None:
+            await sessions.announce_end(bot, db, ended, reason="stop")
 
     # 2. Already waiting? Just remind them — no duplicate queue row.
     if await matching.is_queued(session, user.id):
@@ -108,11 +110,14 @@ async def start_normal_search(
 
 @router.callback_query(F.data == "chat:normal")
 async def cb_normal_chat(
-    callback: CallbackQuery, session, db: Database, lang: str
+    callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
 ) -> None:
     if not runtime.get_bool("normal_chat_enabled"):
         await callback.answer(t(lang, "normal.disabled"), show_alert=True)
         return
+
+    # Clear any stuck FSM state before starting a new search.
+    await state.clear()
 
     from handlers.start import get_or_create_user  # local import avoids a cycle
 

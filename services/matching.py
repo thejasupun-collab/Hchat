@@ -53,6 +53,14 @@ async def enqueue(
 
 async def dequeue(session: AsyncSession, user_db_id: int) -> None:
     await session.execute(delete(MatchQueue).where(MatchQueue.user_id == user_db_id))
+    # Also reset the user's status if they were queued.
+    user = await session.get(User, user_db_id)
+    if user is not None and user.status == STATUS_QUEUED:
+        user.status = (
+            STATUS_AVAILABLE
+            if (user.role == ROLE_GIRL and user.is_online)
+            else STATUS_OFFLINE
+        )
     await session.commit()
 
 
