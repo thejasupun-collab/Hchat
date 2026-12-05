@@ -1,0 +1,46 @@
+name: Bug report
+description: Something is broken in the bot
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Do not paste your bot token or `.env` contents.**
+        For security issues use SECURITY.md instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Short description + what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. /start as a guy
+        2. tap 🔥 18+ chat
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `journalctl -u hchat -n 50 --no-pager` (remove secrets).
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version
+      placeholder: "cc22052"
+  - type: dropdown
+    id: env
+    attributes:
+      label: Environment
+      options:
+        - VPS + systemd
+        - Local (python main.py)
+        - Docker
+        - Other

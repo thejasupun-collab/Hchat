@@ -11,7 +11,7 @@ import redis.asyncio as aioredis
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
 from aiogram.fsm.storage.base import BaseStorage
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.redis import RedisStorage
@@ -181,7 +181,18 @@ async def main() -> None:
     setup_logging()
     bot, dp, _db, storage = await build_app()
 
-    me = await bot.get_me()
+    try:
+        me = await bot.get_me()
+    except TelegramUnauthorizedError:
+        log.error(
+            "Telegram rejected BOT_TOKEN (401 Unauthorized).\n"
+            "Revoked or mistyped? Open @BotFather → /revoke, copy the new token "
+            "into .env and restart."
+        )
+        with contextlib.suppress(Exception):
+            await bot.session.close()
+        raise SystemExit(2)
+
     log.info(
         "Bot @%s (%s) is up · admins=%s · price=%s⭐ · session=%s min",
         me.username,

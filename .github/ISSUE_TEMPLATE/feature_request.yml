@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest an improvement for the bot or the admin panel
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - User flow (normal / 18+ chat)
+        - Payments & refunds
+        - Admin panel / dashboard
+        - Language (i18n)
+        - Deployment / ops
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is annoying or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behaviour you would like, including admin settings if any.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

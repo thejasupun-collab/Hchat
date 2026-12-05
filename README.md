@@ -221,4 +221,31 @@ python scripts/check_locales.py   # key parity + placeholder + HTML-tag check
 - A **daily summary** (revenue, sessions, refunds, pending earnings, open reports) is sent to all admins at **09:00 server time**.
 - New settings: `default_ui_language` (en/si). All previous settings stay live-editable.
 
+## Quality checks (also run in CI)
+
+```bash
+python -m compileall -q .            # syntax
+python scripts/check_locales.py      # en/si key parity, placeholders, HTML tags
+python scripts/check_callbacks.py    # every keyboard button has a handler
+python scripts/smoke_test.py         # offline DB/flows test, no Telegram calls
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same four steps on Python
+3.11 and 3.12 for every push and pull request.
+
+## Repository layout extras
+
+| Path | Purpose |
+|---|---|
+| `.github/workflows/ci.yml` | CI: compile, locale/callback guards, smoke test |
+| `.github/ISSUE_TEMPLATE/` | bug report / feature request forms |
+| `SECURITY.md` | token-leak and vulnerability reporting |
+| `CONTRIBUTING.md` | local setup + conventions |
+| `LICENSE` | MIT |
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+
 
