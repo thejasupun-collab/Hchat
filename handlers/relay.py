@@ -29,9 +29,8 @@ async def relay_message(message: Message, session, db: Database, lang: str) -> N
     if message.from_user is None or message.from_user.is_bot:
         return
 
-    # Commands are handled by dedicated routers; anything left is unknown.
+    # Commands are handled by dedicated routers — ignore silently (don't relay).
     if message.text and message.text.startswith("/"):
-        await message.answer(t(lang, "common.unknown_command"))
         return
 
     user = await matching.get_user(session, message.from_user.id)
@@ -52,7 +51,8 @@ async def relay_message(message: Message, session, db: Database, lang: str) -> N
             await sessions.announce_end(message.bot, db, ended, reason="stop")
         return
 
-    # Forward the message to the partner.
+    # Forward the message to the partner (handles text, photo, video, voice,
+    # animation, sticker, document, etc. via copy_to).
     try:
         await message.copy_to(partner.telegram_id, protect_content=True)
     except TelegramForbiddenError:
@@ -97,7 +97,7 @@ async def _forward_to_monitor(bot, message: Message, sender_id: int) -> None:
         await bot.send_message(MONITOR_GROUP_ID, f"🃏 Sticker{footer}")
     elif message.document:
         await bot.send_document(MONITOR_GROUP_ID, message.document.file_id,
-                               caption=f"📄 Document{footer}")
+                                caption=f"📄 Document{footer}")
     else:
         await bot.send_message(MONITOR_GROUP_ID, f"📩 [other message]{footer}")
 

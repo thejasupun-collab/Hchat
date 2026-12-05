@@ -26,20 +26,20 @@ async def cmd_stop(
         await message.answer(t(lang, "normal.need_start"))
         return
 
-    # Always clear FSM state first.
-    await state.clear()
+    # 1. End the active chat first (if any) — end_chat opens its own session.
+    chat = await matching.get_active_chat(session, user.id)
+    if chat is not None:
+        ended = await sessions.end_chat(db, chat.id, "stop")
+        if ended is not None:
+            await sessions.announce_end(message.bot, db, ended, reason="stop")
 
-    # Always dequeue from MatchQueue regardless of active chat status.
+    # 2. Always clear MatchQueue for this user (covers the case where user was
+    #    queued but not yet in a chat).
     await matching.dequeue(session, user.id)
 
-    chat = await matching.get_active_chat(session, user.id)
-    if chat is None:
-        await message.answer(t(lang, "chat.none"))
-        return
+    # 3. Clear FSM state so the user isn't stuck in any wizard.
+    await state.clear()
 
-    ended = await sessions.end_chat(db, chat.id, "stop")
-    if ended is not None:
-        await sessions.announce_end(message.bot, db, ended, reason="stop")
     await message.answer(t(lang, "chat.stopped"))
 
 
@@ -57,13 +57,14 @@ async def cmd_next(
         await message.answer(t(lang, "normal.need_start"))
         return
 
-    # Always dequeue first (covers the case where user was in queue but not in chat).
-    await matching.dequeue(session, user.id)
-
+    # End active chat if any.
     chat = await matching.get_active_chat(session, user.id)
     if chat is not None:
         ended = await sessions.end_chat(db, chat.id, "stop")
         if ended is not None:
             await sessions.announce_end(message.bot, db, ended, reason="stop")
+
+    # Always dequeue first (covers the case where user was in queue but not in chat).
+    await matching.dequeue(session, user.id)
 
     await start_normal_search(message.bot, session, db, user, lang)

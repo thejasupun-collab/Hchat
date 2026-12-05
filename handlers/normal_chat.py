@@ -70,24 +70,20 @@ async def start_normal_search(
     Normal chat is open to everyone — role and ``is_online`` are irrelevant
     here (that flag only drives the 18+ host pool), so any waiter is a valid
     partner.
-    """
-    # 1. Already in a chat? Auto-close the old chat so the user can search again.
-    active = await matching.get_active_chat(session, user.id)
-    if active is not None:
-        ended = await sessions.end_chat(db, active.id, "stop")
-        if ended is not None:
-            await sessions.announce_end(bot, db, ended, reason="stop")
 
-    # 2. Already waiting? Just remind them — no duplicate queue row.
+    NOTE: Callers MUST ensure the user is not already in a chat or queue
+    before calling this function. See ``cb_normal_chat`` for the guard.
+    """
+    # 1. Already waiting? Just remind them — no duplicate queue row.
     if await matching.is_queued(session, user.id):
         await notify(bot, user.telegram_id, t(lang, "normal.searching"))
         return False
 
-    # 3. Join the queue and commit before looking for a partner.
+    # 2. Join the queue and commit before looking for a partner.
     await matching.enqueue(session, user, CHAT_NORMAL, user.language or "en")
     await session.commit()
 
-    # 4. Match: deletes both queue rows, creates the chat and commits.
+    # 3. Match: deletes both queue rows, creates the chat and commits.
     chat = await matching.find_normal_partner(session, user)
     if chat is None:
         # Lost a simultaneous race? Then the chat already exists — use it.
@@ -98,7 +94,7 @@ async def start_normal_search(
         spawn(_retry_search(bot, db, user, lang), name=f"retry-{user.telegram_id}")
         return False
 
-    # 5. Tell both sides they are connected.
+    # 4. Tell both sides they are connected.
     partner = await session.get(User, chat.girl_id) if chat.girl_id else None
     await notify(bot, user.telegram_id, t(lang, "normal.matched"))
     if partner is not None and partner.telegram_id != user.telegram_id:
@@ -116,11 +112,24 @@ async def cb_normal_chat(
         await callback.answer(t(lang, "normal.disabled"), show_alert=True)
         return
 
-    # Clear any stuck FSM state before starting a new search.
-    await state.clear()
-
     from handlers.start import get_or_create_user  # local import avoids a cycle
 
     user = await get_or_create_user(session, callback.from_user)
     await callback.answer()
+
+    # --- Strict guard: reject if already in a chat or in the queue ---
+    queued = await matching.is_queued(session, user.id)
+    active_chat = await matching.get_active_chat(session, user.id)
+
+    if queued or active_chat is not None:
+        await notify(
+            callback.bot,
+            user.telegram_id,
+            t(lang, "normal.already_in_chat"),
+        )
+        return
+
+    # Clear any stuck FSM state before starting a new search.
+    await state.clear()
+
     await start_normal_search(callback.bot, session, db, user, lang)
