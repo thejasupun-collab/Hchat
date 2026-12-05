@@ -112,12 +112,13 @@ def adult_entry_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
 
 
 def adult_pay_keyboard(lang: str, price: int) -> InlineKeyboardMarkup:
-    """18+ payment choice: Telegram Stars or CryptoBot (USDT)."""
+    """18+ payment choice: Stars, Crypto, or Credits."""
     builder = InlineKeyboardBuilder()
     builder.button(
         text=t(lang, "btn.pay_stars", price=price), callback_data="adult:pay:stars"
     )
     builder.button(text=t(lang, "btn.pay_crypto"), callback_data="adult:pay:crypto")
+    builder.button(text=t(lang, "btn.pay_credits"), callback_data="adult:pay:credits")
     builder.button(text=t(lang, "common.cancel"), callback_data="flow:cancel")
     builder.adjust(1)
     return builder.as_markup()
