@@ -1,0 +1,24 @@
+[Unit]
+Description=Hchat Telegram Bot
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hchat
+Group=hchat
+WorkingDirectory=/opt/hchat
+EnvironmentFile=/opt/hchat/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/hchat/venv/bin/python /opt/hchat/main.py
+Restart=always
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=30s
+
+# Basic hardening (no effect on the bot's own permissions)
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
