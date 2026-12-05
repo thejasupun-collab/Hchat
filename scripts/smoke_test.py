@@ -28,6 +28,7 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from config import env_seeds  # noqa: E402
 from database import Database  # noqa: E402
+from handlers import adult_chat  # noqa: E402
 from handlers import chat as chat_handlers  # noqa: E402
 from handlers import rating  # noqa: E402
 from middlewares.relay import RelayMiddleware  # noqa: E402
@@ -40,6 +41,7 @@ from models import (  # noqa: E402
     PAYMENT_REFUNDED,
     ROLE_GIRL,
     STATUS_AVAILABLE,
+    STATUS_OFFLINE,
     HostEarning,
     MatchQueue,
     Payment,
@@ -55,6 +57,7 @@ from services import (  # noqa: E402
     stats,
 )
 from services.i18n import t  # noqa: E402
+from services.offers import offers as offer_registry  # noqa: E402
 from services.settings import runtime  # noqa: E402
 
 ADMIN = 1
@@ -67,6 +70,9 @@ class FakeSession(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[tuple[str, object]] = []
+        # When True every SendMessage raises, mimicking a girl who blocked the
+        # bot — used to prove the 18+ flow refunds instead of getting stuck.
+        self.fail_send = False
 
     async def close(self) -> None:
         return None
@@ -77,6 +83,10 @@ class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
         self.calls.append((name, getattr(method, "chat_id", None)))
+        if name == "SendMessage" and self.fail_send:
+            from aiogram.exceptions import TelegramBadRequest  # noqa: E402
+
+            raise TelegramBadRequest(method=method, message="Forbidden: bot blocked")
         if name in {"SendMessage", "EditMessageText", "CopyMessage"}:
             return Message(
                 message_id=1,
@@ -473,6 +483,143 @@ async def run() -> None:
         and status_3 == redeem.STATUS_OK
         and status_4 == redeem.STATUS_EXHAUSTED
         and missing_status == redeem.STATUS_NOT_FOUND,
+    )
+
+    # ------------------------------------------------- 18+ single-girl matching
+    # The old broadcast engine left a paid guy stuck ('payment in progress')
+    # whenever the offer never reached a girl. The new engine must ALWAYS refund
+    # on a failed delivery / no host / timeout, and only start a chat on accept.
+    async with db.session() as session:
+        guy18 = User(telegram_id=900, full_name="Guy18", role="guy", credits=0)
+        girl18 = User(
+            telegram_id=901,
+            full_name="Girl18",
+            role=ROLE_GIRL,
+            is_online=True,
+            status=STATUS_AVAILABLE,
+            language="en",
+        )
+        session.add_all([guy18, girl18])
+        await session.commit()
+        guy18_id = guy18.id
+
+    async def _paid(amount: int) -> int:
+        async with db.session() as session:
+            row = await payments.record_payment(
+                session,
+                user_db_id=guy18_id,
+                payload=payments.build_payload(amount, "en"),
+                charge_id=None,
+                stars=amount,
+                status=PAYMENT_PAID,
+            )
+            return row.id
+
+    async def _guy_credits() -> int:
+        async with db.session() as session:
+            row = await matching.get_user(session, 900)
+            return row.credits
+
+    async def _payment_status(pid: int) -> str:
+        async with db.session() as session:
+            row = await session.get(Payment, pid)
+            return row.status
+
+    # Only girl 901 may be offered for the checks below (girl 600 is still
+    # online from earlier sections).
+    async with db.session() as session:
+        online_other = await matching.get_user(session, 600)
+        if online_other is not None:
+            online_other.is_online = False
+            online_other.status = STATUS_OFFLINE
+        await session.commit()
+
+    # --- delivery fails (girl blocked the bot) -> refund + release
+    fail_pid = await _paid(100)
+    bot.session.fail_send = True
+    try:
+        await adult_chat._run_single_search(
+            bot, db, guy_telegram_id=900, language="en",
+            payment_id=fail_pid, lang="en", price=100,
+        )
+    finally:
+        bot.session.fail_send = False
+    async with db.session() as session:
+        girl_row = await matching.get_user(session, 901)
+    check(
+        "18+ send failure refunds the guy",
+        await _guy_credits() == 100
+        and await _payment_status(fail_pid) == PAYMENT_CREDITED,
+    )
+    check("18+ send failure releases the girl", girl_row.status == STATUS_AVAILABLE)
+
+    # --- no girl available -> refund
+    async with db.session() as session:
+        girl_row = await matching.get_user(session, 901)
+        girl_row.status = STATUS_OFFLINE
+        await session.commit()
+    no_pid = await _paid(100)
+    await adult_chat._run_single_search(
+        bot, db, guy_telegram_id=900, language="en",
+        payment_id=no_pid, lang="en", price=100,
+    )
+    check(
+        "18+ no-girl refunds the guy",
+        await _guy_credits() == 200 and await _payment_status(no_pid) == PAYMENT_CREDITED,
+    )
+
+    # --- nobody accepts within the window -> refund + release
+    async with db.session() as session:
+        girl_row = await matching.get_user(session, 901)
+        girl_row.status = STATUS_AVAILABLE
+        girl_row.is_online = True
+        await session.commit()
+    to_pid = await _paid(100)
+    real_get_int = adult_chat.runtime.get_int
+    adult_chat.runtime.get_int = (  # type: ignore[assignment]
+        lambda key: 1 if key == "accept_timeout_seconds" else real_get_int(key)
+    )
+    try:
+        await adult_chat._run_single_search(
+            bot, db, guy_telegram_id=900, language="en",
+            payment_id=to_pid, lang="en", price=100,
+        )
+    finally:
+        adult_chat.runtime.get_int = real_get_int  # type: ignore[assignment]
+    async with db.session() as session:
+        girl_row = await matching.get_user(session, 901)
+    check(
+        "18+ timeout refunds the guy",
+        await _guy_credits() == 300 and await _payment_status(to_pid) == PAYMENT_CREDITED,
+    )
+    check("18+ timeout releases the girl", girl_row.status == STATUS_AVAILABLE)
+
+    # --- the girl accepts -> a real chat starts (payment consumed)
+    acc_pid = await _paid(100)
+    task = asyncio.create_task(
+        adult_chat._run_single_search(
+            bot, db, guy_telegram_id=900, language="en",
+            payment_id=acc_pid, lang="en", price=100,
+        )
+    )
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        waiting = [
+            o for o in offer_registry._offers.values() if o.host_telegram_id == 901
+        ]
+        if waiting:
+            waiting[0].decide(True)
+            break
+    await asyncio.wait_for(task, timeout=5)
+    async with db.session() as session:
+        guy_row = await matching.get_user(session, 900)
+        active = await matching.get_active_chat(session, guy_row.id)
+    check(
+        "18+ accept starts an adult chat",
+        active is not None
+        and active.chat_type == CHAT_ADULT
+        and active.is_active is True
+        and await _payment_status(acc_pid) == PAYMENT_CONSUMED,
     )
 
     await bot.session.close()

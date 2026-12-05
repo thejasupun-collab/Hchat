@@ -147,6 +147,9 @@
   "gate.not_yet": "❌ ඔයා තවම join වෙලා නෑ",
   "gate.ok": "✅ Verified",
   "adult.already_searching": "⏳ ඔයාගේ payment එකක් දැනටමත් process වෙනවා — search එක ඉවර වෙනකන් ඉන්න.",
+  "adult.searching": "⏳ හොයනවා... Girl කෙනෙක් accept කරන්න ඉන්නවා.",
+  "adult.error_refunded": "❌ සම්බන්ධ වෙන්න බැරි වුණා. credits {price} ආපහු ලැබුණා.",
+  "adult.no_accept_refunded": "❌ Girl accept කළේ නෑ. credits {price} ආපහු ලැබුණා.",
 
   "menu.set_price": "💲 මිලක් නියම කරන්න",
   "earn.price_prompt": "💲 <b>ඔයාගේ මිල නියම කරන්න</b>\n\nදැන්: <b>{current}</b> ⭐\nඑක session එකකට ගන්න Stars ප්‍රමාණය එවන්න.\n\n<b>Tip:</b> 🇱🇰 Sinhala = LKR ⭐ | 🇬🇧 English = USD ⭐\n/cancel දැනට තියෙන මිල තියාගන්න.",

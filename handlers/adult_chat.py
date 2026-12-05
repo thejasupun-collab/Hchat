@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import secrets
 import uuid
 from datetime import date, datetime
 
@@ -15,6 +17,7 @@ from sqlalchemy import select
 from database import Database
 from keyboards import (
     LANGUAGES,
+    accept_keyboard,
     adult_entry_keyboard,
     adult_pay_keyboard,
     cancel_keyboard,
@@ -24,17 +27,20 @@ from keyboards import (
 )
 from models import (
     CHAT_ADULT,
+    PAYMENT_CONSUMED,
     PAYMENT_CREDITED,
     PAYMENT_PAID,
+    PAYMENT_REFUNDED,
     ROLE_GIRL,
     STATUS_AVAILABLE,
-    STATUS_IN_CHAT,
+    STATUS_OFFLINE,
+    STATUS_WAITING_ACCEPT,
     Payment,
     Tip,
     User,
     utcnow,
 )
-from services import adult_flow, matching, payments, sessions, stats
+from services import matching, payments, sessions, stats
 from services.i18n import t
 from services.notify import notify
 from services.notify import notify_admins
@@ -45,6 +51,45 @@ from states import AdultFlow, AgeGate
 
 log = logging.getLogger(__name__)
 router = Router(name="adult")
+
+# Guys with a search currently in flight — the in-memory "payment in progress"
+# lock. It is only ever a fast guard; the real safety net is the refund that
+# every failure path in ``_run_single_search`` performs.
+_active_searches: set[int] = set()
+# Fallback timeout when the admin setting is missing/zero.
+SEARCH_TIMEOUT_SECONDS = 60
+
+
+async def _clear_lock(session, state: FSMContext, user: User) -> None:
+    """Clear a stale 'payment in progress' lock so the guy can start again.
+
+    Drops the FSM state and refunds any leftover ``PAID`` payment that no live
+    search owns. A genuinely in-flight search (``_active_searches``) is left
+    untouched so we never refund a search that is about to succeed.
+    """
+    await state.clear()
+    if user.telegram_id in _active_searches:
+        return
+    stuck = list(
+        (
+            await session.execute(
+                select(Payment).where(
+                    Payment.user_id == user.id, Payment.status == PAYMENT_PAID
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not stuck:
+        return
+    for payment in stuck:
+        user.credits += payment.stars
+        payment.status = PAYMENT_CREDITED
+        payment.note = "stale lock cleared"[:250]
+        payment.resolved_at = utcnow()
+    await session.commit()
+    log.info("Cleared %d stale payment lock(s) for %s", len(stuck), user.telegram_id)
 
 
 def _parse_dob(text: str) -> date | None:
@@ -87,10 +132,10 @@ async def cb_adult_chat(
 ) -> None:
     from handlers.start import get_or_create_user
 
-    # Clear any stuck FSM state first.
-    await state.clear()
-
     user = await get_or_create_user(session, callback.from_user)
+
+    # Clear any stuck FSM state / stale payment lock first so he is never blocked.
+    await _clear_lock(session, state, user)
 
     # Auto-close any existing active chat so user can start a new search.
     active = await matching.get_active_chat(session, user.id)
@@ -122,9 +167,11 @@ async def cb_adult_continue(
 ) -> None:
     from handlers.start import get_or_create_user
 
-    await state.clear()
-
     user = await get_or_create_user(session, callback.from_user)
+
+    # Clear any stuck FSM state / stale payment lock first so he is never blocked.
+    await _clear_lock(session, state, user)
+
     active = await matching.get_active_chat(session, user.id)
     if active is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
@@ -180,6 +227,223 @@ async def handle_dob(message: Message, session, state: FSMContext, lang: str) ->
     await _ask_language(message, state, snapshot, lang)
 
 
+async def _refund_guy_credits(
+    bot: Bot,
+    db: Database,
+    *,
+    guy_telegram_id: int,
+    payment_id: int | None,
+    amount: int,
+    lang: str,
+    key: str,
+) -> None:
+    """Give ``amount`` credits back to the guy, settle the payment and tell him.
+
+    Idempotent: an already-settled payment is never paid out twice, so
+    overlapping failure paths can never double-credit.
+    """
+    async with db.session() as session:
+        guy = await matching.get_user(session, guy_telegram_id)
+        if payment_id is not None:
+            payment = await session.get(Payment, payment_id)
+            if payment is not None and payment.status in {
+                PAYMENT_CREDITED,
+                PAYMENT_REFUNDED,
+                PAYMENT_CONSUMED,
+            }:
+                log.info("Payment #%s already settled — refund skipped", payment_id)
+                return
+        if guy is not None:
+            guy.credits += amount
+            lang = guy.ui_language or lang
+        if payment_id is not None:
+            await payments.set_status(
+                session, payment_id, PAYMENT_CREDITED, "refunded: no match"
+            )
+        await session.commit()
+    await notify(bot, guy_telegram_id, t(lang, key, price=amount))
+
+
+async def _release_girl(db: Database, girl_db_id: int) -> None:
+    """Put a girl who was waiting for accept back into the pool."""
+    async with db.session() as session:
+        girl = await session.get(User, girl_db_id)
+        if girl is not None and girl.status == STATUS_WAITING_ACCEPT:
+            girl.status = STATUS_AVAILABLE if girl.is_online else STATUS_OFFLINE
+            await session.commit()
+
+
+async def _run_single_search(
+    bot: Bot,
+    db: Database,
+    *,
+    guy_telegram_id: int,
+    language: str,
+    payment_id: int | None,
+    lang: str,
+    price: int,
+    preferred_host_telegram_id: int | None = None,
+) -> None:
+    """Offer ONE random available girl; refund on failure, timeout or ignore.
+
+    This is the whole 18+ matching engine: pick a host -> send the Accept/Ignore
+    message inside ``try/except`` -> on any failure credit the guy back and tell
+    him, on success wait the accept window and start the chat.
+    """
+    _active_searches.add(guy_telegram_id)
+    offer_obj = None
+    girl_db_id: int | None = None
+    timeout = runtime.get_int("accept_timeout_seconds") or SEARCH_TIMEOUT_SECONDS
+
+    try:
+        # 1. Pick ONE available girl (language ignored on purpose). Honour an
+        #    explicit "chat again" host when she is still available.
+        async with db.session() as session:
+            girl = None
+            if (
+                preferred_host_telegram_id
+                and preferred_host_telegram_id != guy_telegram_id
+            ):
+                candidate = await matching.get_user(session, preferred_host_telegram_id)
+                if (
+                    candidate is not None
+                    and candidate.role == ROLE_GIRL
+                    and not candidate.is_banned
+                    and candidate.status == STATUS_AVAILABLE
+                ):
+                    girl = candidate
+            if girl is None:
+                girl = await matching.get_random_available_host(
+                    session, {guy_telegram_id}
+                )
+
+        if girl is None:
+            log.info("No girl available for %s (%s)", guy_telegram_id, language)
+            await _refund_guy_credits(
+                bot,
+                db,
+                guy_telegram_id=guy_telegram_id,
+                payment_id=payment_id,
+                amount=price,
+                lang=lang,
+                key="adult.error_refunded",
+            )
+            return
+
+        # 2. Send the Accept/Ignore offer. Every send failure is caught here and
+        #    refunded immediately — this is the fix for the "stuck" payment.
+        girl_lang = girl.ui_language or "en"
+        offer_obj = offers.create(
+            guy_telegram_id, girl.telegram_id, language, search_id=secrets.token_hex(6)
+        )
+        try:
+            msg = await bot.send_message(
+                girl.telegram_id,
+                t(
+                    girl_lang,
+                    "adult.offer_prompt",
+                    language=language.upper(),
+                    timeout=timeout,
+                ),
+                reply_markup=accept_keyboard(offer_obj.token, girl_lang),
+            )
+        except Exception as e:  # noqa: BLE001 - any failure must refund the guy
+            log.error("Failed to send match to girl %s: %s", girl.telegram_id, e)
+            offers.drop(offer_obj.token)
+            await _refund_guy_credits(
+                bot,
+                db,
+                guy_telegram_id=guy_telegram_id,
+                payment_id=payment_id,
+                amount=price,
+                lang=lang,
+                key="adult.error_refunded",
+            )
+            return
+        offer_obj.message_id = msg.message_id
+
+        # 3. She is now reserved and the guy is told the search has started.
+        async with db.session() as session:
+            girl_row = await session.get(User, girl.id)
+            if girl_row is not None:
+                girl_row.status = STATUS_WAITING_ACCEPT
+                await session.commit()
+        girl_db_id = girl.id
+        await notify(bot, guy_telegram_id, t(lang, "adult.searching"))
+
+        # 4. Wait up to the accept window for her decision.
+        try:
+            await asyncio.wait_for(offer_obj.event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
+        if offer_obj.accepted:
+            # 5a. Accepted — start the paid session.
+            chat = await sessions.start_adult_chat(
+                db, guy_telegram_id, girl.telegram_id, language, payment_id, bot=bot
+            )
+            if chat is None:
+                await _release_girl(db, girl_db_id)
+                await _refund_guy_credits(
+                    bot,
+                    db,
+                    guy_telegram_id=guy_telegram_id,
+                    payment_id=payment_id,
+                    amount=price,
+                    lang=lang,
+                    key="adult.error_refunded",
+                )
+                return
+            minutes = runtime.get_int("session_minutes")
+            await notify(
+                bot, guy_telegram_id, t(lang, "adult.match_found", minutes=minutes)
+            )
+            await notify(
+                bot,
+                girl.telegram_id,
+                t(
+                    girl_lang,
+                    "adult.host_connected",
+                    minutes=minutes,
+                    min_rating=runtime.get_int("min_rating_for_earning"),
+                    percent=runtime.get_int("host_earning_percent"),
+                ),
+            )
+            return
+
+        # 5b. Ignored or timed out — release her and refund the guy.
+        log.info(
+            "No accept for %s from %s (%s)", guy_telegram_id, girl.telegram_id, language
+        )
+        await _release_girl(db, girl_db_id)
+        await _refund_guy_credits(
+            bot,
+            db,
+            guy_telegram_id=guy_telegram_id,
+            payment_id=payment_id,
+            amount=price,
+            lang=lang,
+            key="adult.no_accept_refunded",
+        )
+    except Exception:  # noqa: BLE001 - never leave a payment stuck
+        log.exception("Single search failed for %s", guy_telegram_id)
+        if girl_db_id is not None:
+            await _release_girl(db, girl_db_id)
+        await _refund_guy_credits(
+            bot,
+            db,
+            guy_telegram_id=guy_telegram_id,
+            payment_id=payment_id,
+            amount=price,
+            lang=lang,
+            key="adult.error_refunded",
+        )
+    finally:
+        if offer_obj is not None:
+            offers.drop(offer_obj.token)
+        _active_searches.discard(guy_telegram_id)
+
+
 async def _charge_credits(
     bot: Bot,
     message: Message,
@@ -218,16 +482,20 @@ async def _charge_credits(
             credits=user.credits,
         )
     )
-    # Run the search as a tracked background task (asyncio.create_task under the
-    # hood via services.tasks.spawn) so the 60s accept window is never
+    # Mark the search as active *before* spawning so a fast re-tap can't see a
+    # window where the lock is unset and double-charge. Run it as a tracked
+    # background task (services.tasks.spawn) so the 60s accept window is never
     # garbage-collected or cancelled mid-flight.
+    _active_searches.add(user.telegram_id)
     spawn(
-        adult_flow.run_host_search(
+        _run_single_search(
             bot,
             db,
             guy_telegram_id=user.telegram_id,
             language=language,
             payment_id=payment.id,
+            lang=lang,
+            price=price,
             preferred_host_telegram_id=preferred_host or None,
         ),
         name=f"search-{user.telegram_id}",
@@ -320,12 +588,15 @@ async def cb_pay_credits(
     if await matching.get_active_chat(session, user.id) is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
         return
-    if await payments.has_open_payment(session, user.id):
+
+    # Read the chosen language/host *before* clearing state, then drop any stale
+    # payment lock so a previously stuck search never blocks a new one.
+    language, host = await _pay_context(state, user)
+    await _clear_lock(session, state, user)
+    if user.telegram_id in _active_searches:
         await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
         return
 
-    language, host = await _pay_context(state, user)
-    await state.clear()
     await callback.answer()
     await _charge_credits(
         callback.bot,
@@ -350,12 +621,13 @@ async def cb_pay_stars(
     if await matching.get_active_chat(session, user.id) is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
         return
-    if await payments.has_open_payment(session, user.id):
+
+    language, host = await _pay_context(state, user)
+    await _clear_lock(session, state, user)
+    if user.telegram_id in _active_searches:
         await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
         return
 
-    language, host = await _pay_context(state, user)
-    await state.clear()
     await callback.answer()
     await _send_invoice(
         callback.message,
@@ -408,8 +680,12 @@ async def on_successful_payment(
     language = parsed[1] if parsed is not None else (user.language or "en")
     host_hint = parsed[2] if parsed is not None else 0
 
-    # Paid while already chatting? Give the value back instead of searching.
-    if await matching.get_active_chat(session, user.id) is not None:
+    # Paid while already chatting (or already searching)? Credit it back
+    # instead of starting a second, overlapping search.
+    if (
+        await matching.get_active_chat(session, user.id) is not None
+        or user.telegram_id in _active_searches
+    ):
         user.credits += info.total_amount
         await session.commit()
         await payments.record_payment(
@@ -419,7 +695,7 @@ async def on_successful_payment(
             charge_id=info.telegram_payment_charge_id,
             stars=info.total_amount,
             status=PAYMENT_CREDITED,
-            note="paid while in chat",
+            note="paid while busy",
         )
         await message.answer(
             t(lang, "pay.auto_credited", stars=info.total_amount, balance=user.credits)
@@ -443,13 +719,17 @@ async def on_successful_payment(
             language=language.upper(),
         )
     )
+    # Lock before spawning so a duplicate update can't start two searches.
+    _active_searches.add(user.telegram_id)
     spawn(
-        adult_flow.run_host_search(
+        _run_single_search(
             message.bot,
             db,
             guy_telegram_id=user.telegram_id,
             language=language,
             payment_id=payment.id,
+            lang=lang,
+            price=info.total_amount,
             preferred_host_telegram_id=host_hint or None,
         ),
         name=f"search-{user.telegram_id}",
@@ -510,7 +790,7 @@ async def _handle_tip_payment(
 
 # --------------------------------------------------------------- host offers
 @router.callback_query(F.data.startswith("offer:"))
-async def cb_offer(callback: CallbackQuery, session, lang: str) -> None:
+async def cb_offer(callback: CallbackQuery, lang: str) -> None:
     parts = (callback.data or "").split(":")
     if len(parts) != 3:
         await callback.answer()
@@ -530,11 +810,10 @@ async def cb_offer(callback: CallbackQuery, session, lang: str) -> None:
         await callback.answer(t(lang, "adult.already_decided"))
         return
 
-    host = await matching.get_user(session, callback.from_user.id)
-    if accepted and host is not None:
-        host.status = STATUS_IN_CHAT
-        await session.commit()
-
+    # The waiting search coroutine owns the session/status transition: on Accept
+    # it calls sessions.start_adult_chat (which sets IN_CHAT) and on Ignore it
+    # refunds the guy. Setting IN_CHAT here would strand the girl if the chat
+    # creation then failed.
     await callback.answer(
         t(lang, "adult.accepted") if accepted else t(lang, "adult.ignored")
     )

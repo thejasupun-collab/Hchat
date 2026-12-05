@@ -147,6 +147,9 @@
   "gate.not_yet": "❌ You haven't joined yet",
   "gate.ok": "✅ Verified",
   "adult.already_searching": "⏳ You already have a payment in progress — wait for the search to finish.",
+  "adult.searching": "⏳ Searching... Waiting for girl to accept.",
+  "adult.error_refunded": "❌ Error connecting. {price} credits refunded.",
+  "adult.no_accept_refunded": "❌ Girl did not accept. {price} credits refunded.",
 
   "menu.set_price": "💲 Set price",
   "earn.price_prompt": "💲 <b>Set your price</b>\n\nCurrent: <b>{current}</b> ⭐\nSend the number of Stars you want to charge per session.\n\n<b>Tip:</b> Sinhala = LKR → ⭐ | English = USD → ⭐\n/cancel to keep the current price.",

@@ -196,6 +196,27 @@ async def online_host_count(session: AsyncSession, language: str) -> int:
     return int((await session.execute(stmt)).scalar() or 0)
 
 
+async def get_random_available_host(
+    session: AsyncSession, exclude_telegram_ids: set[int]
+) -> Optional[User]:
+    """Return ONE random girl who is ``available`` (language intentionally ignored).
+
+    A girl's status only becomes ``available`` while she is in the host pool, so
+    this is exactly the "role='girl' AND status='available'" query the 18+ flow
+    needs. It never requires ``is_online`` so a girl who just went online is
+    matched even before her row is refreshed.
+    """
+    stmt = select(User).where(
+        User.role == ROLE_GIRL,
+        User.status == STATUS_AVAILABLE,
+        User.is_banned.is_(False),
+    )
+    if exclude_telegram_ids:
+        stmt = stmt.where(User.telegram_id.notin_(exclude_telegram_ids))
+    stmt = stmt.order_by(func.random()).limit(1)
+    return (await session.execute(stmt)).scalars().first()
+
+
 async def get_all_available_hosts(
     session: AsyncSession, language: str, exclude_telegram_ids: set[int]
 ) -> list[User]:

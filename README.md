@@ -20,7 +20,7 @@ graceful, restart-safe session engine.
 - **18+ age gate** — Terms acceptance + DOB verification (`DD/MM/YYYY`); under 18 → permanent block + admin alert.
 - **Normal chat** — free anonymous pairing with language preference, `/next`, `/stop`, message relay with `protect_content=True`.
 - **18+ entry stats** — before anything is charged: 🟢 girls online, 💬 girls in chat, 🎟 your credits, price and session length.
-- **18+ chat** — DOB gate → language (live counts per language) → **explicit pay choice** (100 ⭐ Stars or 100 🎟 credits) → Accept/Ignore loop with per-host timeout and a capped search window → timed session → rating.
+- **18+ chat** — DOB gate → language (live counts per language) → **explicit pay choice** (100 ⭐ Stars or 100 🎟 credits) → **one random available girl** is offered (Accept/Ignore) with a 60 s window → timed session → rating. Any failure to reach her (no girl, send error, timeout or ignore) **refunds the credits automatically**, so a paid user is never stuck on "payment in progress".
 - **Auto credit-back** — if no girl accepts, the full amount is added back to the user's profile balance (`auto_credit_on_no_match`, default on) and the payment is marked `credited`.
 - **Girls earn 75%** of what the client actually paid for the chat (`host_earning_percent`), only when the rating meets the minimum.
 - **Referrals** — deep links (`?start=ref_<id>`): every 20 referrals → 2 credits; when all referrals together spent 5000 → 100 credits once. Every payout is recorded in `referral_rewards`.
@@ -44,7 +44,7 @@ services/
   settings.py         runtime settings registry + validation + audit
   matching.py         queue, partner/host selection (atomic host claim)
   stats.py            live counters (girls online / in chat / per language)
-  adult_flow.py       Accept/Ignore loop + capped search window
+  adult_flow.py       legacy broadcast engine (unused — see handlers/adult_chat.py)
   sessions.py         start/end, expiry sweeper, startup reconcile
   payments.py         payloads (price+language locked), Stars invoices, credits
   membership.py       cached forced-channel membership checks
