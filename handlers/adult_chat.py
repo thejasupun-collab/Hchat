@@ -13,12 +13,21 @@ import secrets
 import uuid
 from datetime import date, datetime
 
+from aiocryptopay import AioCryptoPay
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+)
 from sqlalchemy import select
 
+import config
 from database import Database
 from keyboards import (
     LANGUAGES,
@@ -61,6 +70,12 @@ router = Router(name="adult")
 _active_searches: set[int] = set()
 # Fallback timeout when the admin setting is missing/zero.
 SEARCH_TIMEOUT_SECONDS = 60
+# CryptoBot invoice handling.
+CRYPTO_INVOICE_TTL_SECONDS = 900  # invoice lifetime (15 min)
+CRYPTO_POLL_INTERVAL_SECONDS = 5
+CRYPTO_POLL_TIMEOUT_SECONDS = 1000  # outlast the TTL so we catch the final state
+# Guys with a crypto invoice currently being created/polled (anti-spam).
+_crypto_inflight: set[int] = set()
 # How often the broadcast loop re-scans for girls who just came online.
 BROADCAST_INTERVAL_SECONDS = 10
 
@@ -670,6 +685,140 @@ async def _send_invoice(
     )
 
 
+def _stars_to_usdt(stars: int) -> float:
+    """Convert a Stars price to USDT (100 Stars ≈ 1 USDT by default)."""
+    return round(stars / max(1, config.CREDITS_PER_USDT), 2)
+
+
+def _crypto_token() -> str:
+    return (config.CRYPTO_PAY_TOKEN or "").strip()
+
+
+async def _start_paid_search_crypto(
+    bot: Bot,
+    db: Database,
+    *,
+    guy_telegram_id: int,
+    invoice_id: int,
+    language: str,
+    host_hint: int,
+    price: int,
+    lang: str,
+) -> None:
+    """A crypto invoice was paid: verify, record it and start matching.
+
+    Idempotent on ``charge_id`` so a slow/overlapping poll can never charge a
+    guy twice for the same invoice.
+    """
+    charge_id = f"crypto:{invoice_id}"
+    async with db.session() as session:
+        guy = await matching.get_user(session, guy_telegram_id)
+        if guy is None:
+            return
+        duplicate = await session.scalar(
+            select(Payment.id).where(Payment.charge_id == charge_id)
+        )
+        if duplicate is not None:
+            return
+        busy = (
+            await matching.get_active_chat(session, guy.id) is not None
+            or guy_telegram_id in _active_searches
+        )
+        payment = await payments.record_payment(
+            session,
+            user_db_id=guy.id,
+            payload=payments.build_payload(price, language, host_hint),
+            charge_id=charge_id,
+            stars=price,
+            status=PAYMENT_CREDITED if busy else PAYMENT_PAID,
+            note="crypto: paid while busy" if busy else "crypto",
+        )
+        if busy:
+            guy.credits += price
+            balance = guy.credits
+            await session.commit()
+            await notify(
+                bot,
+                guy_telegram_id,
+                t(lang, "pay.auto_credited", stars=price, balance=balance),
+            )
+            return
+        payment_id = payment.id
+
+    await notify(
+        bot,
+        guy_telegram_id,
+        t(lang, "adult.payment_received", stars=price, language=language.upper()),
+    )
+    _active_searches.add(guy_telegram_id)
+    spawn(
+        _run_broadcast_search(
+            bot,
+            db,
+            guy_telegram_id=guy_telegram_id,
+            language=language,
+            payment_id=payment_id,
+            lang=lang,
+            price=price,
+            preferred_host_telegram_id=host_hint or None,
+        ),
+        name=f"search-{guy_telegram_id}",
+    )
+
+
+async def _poll_crypto_invoice(
+    bot: Bot,
+    db: Database,
+    *,
+    invoice_id: int,
+    guy_telegram_id: int,
+    language: str,
+    host_hint: int,
+    price: int,
+    lang: str,
+) -> None:
+    """Poll a CryptoBot invoice until paid/expired, then start matching."""
+    try:
+        deadline = asyncio.get_running_loop().time() + CRYPTO_POLL_TIMEOUT_SECONDS
+        paid = False
+        async with AioCryptoPay(token=_crypto_token()) as client:
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(CRYPTO_POLL_INTERVAL_SECONDS)
+                try:
+                    invoice = await client.get_invoices(invoice_ids=invoice_id)
+                except Exception:  # noqa: BLE001 - transient error, keep polling
+                    log.exception("Crypto invoice #%s poll failed", invoice_id)
+                    continue
+                if invoice is None:
+                    continue
+                status = str(invoice.status)
+                if status == "paid":
+                    paid = True
+                    break
+                if status == "expired":
+                    await notify(bot, guy_telegram_id, t(lang, "adult.crypto_expired"))
+                    return
+        if not paid:
+            await notify(bot, guy_telegram_id, t(lang, "adult.crypto_timeout"))
+            return
+        await _start_paid_search_crypto(
+            bot,
+            db,
+            guy_telegram_id=guy_telegram_id,
+            invoice_id=invoice_id,
+            language=language,
+            host_hint=host_hint,
+            price=price,
+            lang=lang,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - never lose a paid invoice silently
+        log.exception("Crypto invoice watcher crashed for #%s", invoice_id)
+    finally:
+        _crypto_inflight.discard(guy_telegram_id)
+
+
 @router.callback_query(AdultFlow.waiting_language, F.data.startswith("lang:"))
 async def cb_language(
     callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
@@ -709,7 +858,7 @@ async def cb_language(
             minutes=runtime.get_int("session_minutes"),
             online=online,
         ),
-        reply_markup=adult_pay_keyboard(lang, price, user.credits >= price),
+        reply_markup=adult_pay_keyboard(lang, price),
     )
 
 
@@ -780,6 +929,81 @@ async def cb_pay_stars(
         language,
         lang,
         preferred_host=host,
+    )
+
+
+@router.callback_query(F.data == "adult:pay:crypto")
+async def cb_pay_crypto(
+    callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
+) -> None:
+    """Create a CryptoBot USDT invoice (100 credits ≈ 1 USDT) and poll it."""
+    from handlers.start import get_or_create_user
+
+    user = await get_or_create_user(session, callback.from_user)
+    if await matching.get_active_chat(session, user.id) is not None:
+        await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
+        return
+
+    language, host = await _pay_context(state, user)
+    await _clear_lock(session, state, user)
+    if user.telegram_id in _active_searches:
+        await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
+        return
+
+    if not _crypto_token():
+        await callback.answer()
+        await callback.message.answer(t(lang, "adult.crypto_disabled"))
+        return
+    if user.telegram_id in _crypto_inflight:
+        await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
+        return
+
+    price = runtime.get_int("adult_price_stars")
+    usdt_amount = _stars_to_usdt(price)
+    _crypto_inflight.add(user.telegram_id)
+    try:
+        async with AioCryptoPay(token=_crypto_token()) as client:
+            invoice = await client.create_invoice(
+                asset="USDT",
+                amount=usdt_amount,
+                currency_type="crypto",
+                description=f"Hchat 18+ chat · {language.upper()}",
+                payload=f"adultcrypto:{user.telegram_id}:{language}:{host}",
+                expires_in=CRYPTO_INVOICE_TTL_SECONDS,
+            )
+    except Exception:  # noqa: BLE001
+        _crypto_inflight.discard(user.telegram_id)
+        log.exception("Could not create crypto invoice for %s", user.telegram_id)
+        await callback.answer()
+        await callback.message.answer(t(lang, "adult.crypto_error"))
+        return
+
+    await callback.answer()
+    pay_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "adult.crypto_button", usdt=usdt_amount),
+                    url=invoice.bot_invoice_url,
+                )
+            ]
+        ]
+    )
+    await callback.message.answer(
+        t(lang, "adult.crypto_invoice", usdt=usdt_amount), reply_markup=pay_kb
+    )
+    spawn(
+        _poll_crypto_invoice(
+            callback.bot,
+            db,
+            invoice_id=invoice.invoice_id,
+            guy_telegram_id=user.telegram_id,
+            language=language,
+            host_hint=host,
+            price=price,
+            lang=lang,
+        ),
+        name=f"crypto-{user.telegram_id}",
     )
 
 
@@ -1032,7 +1256,7 @@ async def cb_chat_again(
             minutes=runtime.get_int("session_minutes"),
             online=await stats.girls_available_count(session, host.language),
         ),
-        reply_markup=adult_pay_keyboard(lang, price, user.credits >= price),
+        reply_markup=adult_pay_keyboard(lang, price),
     )
 
 

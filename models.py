@@ -60,6 +60,10 @@ class User(Base):
 
     credits: Mapped[int] = mapped_column(Integer, default=0)
     total_earnings: Mapped[int] = mapped_column(Integer, default=0)
+    # Redeemable balance owed to a girl (100 credits == 1 USDT).
+    total_credits: Mapped[int] = mapped_column(Integer, default=0)
+    first_earn_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_payout_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     trust_score: Mapped[int] = mapped_column(Integer, default=0)
     messages: Mapped[int] = mapped_column(Integer, default=0)
     chats_count: Mapped[int] = mapped_column(Integer, default=0)

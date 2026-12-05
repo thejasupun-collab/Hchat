@@ -111,17 +111,13 @@ def adult_entry_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def adult_pay_keyboard(lang: str, price: int, credits_ok: bool) -> InlineKeyboardMarkup:
-    """Explicit payment choice — nothing is charged before this tap."""
+def adult_pay_keyboard(lang: str, price: int) -> InlineKeyboardMarkup:
+    """18+ payment choice: Telegram Stars or CryptoBot (USDT)."""
     builder = InlineKeyboardBuilder()
-    if credits_ok:
-        builder.button(
-            text=t(lang, "btn.pay_credits", price=price),
-            callback_data="adult:pay:credits",
-        )
     builder.button(
         text=t(lang, "btn.pay_stars", price=price), callback_data="adult:pay:stars"
     )
+    builder.button(text=t(lang, "btn.pay_crypto"), callback_data="adult:pay:crypto")
     builder.button(text=t(lang, "common.cancel"), callback_data="flow:cancel")
     builder.adjust(1)
     return builder.as_markup()
@@ -138,6 +134,26 @@ def join_gate_keyboard(lang: str, url: str) -> InlineKeyboardMarkup:
 def credits_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text=t(lang, "menu.redeem"), callback_data="menu:redeem")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+CRYPTOBOT_URL = "https://t.me/CryptoBot"
+
+
+def earnings_keyboard(lang: str = "en", *, state: str = "none") -> InlineKeyboardMarkup:
+    """Earnings dashboard buttons.
+
+    ``state`` is ``"ready"`` (Redeem Now), ``"locked"`` (Redeem Locked) or
+    ``"none"`` (no redeem button). The CryptoBot setup link is always shown so
+    the girl can start the bot before her first payout.
+    """
+    builder = InlineKeyboardBuilder()
+    if state == "ready":
+        builder.button(text=t(lang, "menu.redeem_now"), callback_data="redeem_now")
+    elif state == "locked":
+        builder.button(text=t(lang, "menu.redeem_locked"), callback_data="redeem_locked")
+    builder.button(text=t(lang, "menu.setup_crypto"), url=CRYPTOBOT_URL)
     builder.adjust(1)
     return builder.as_markup()
 

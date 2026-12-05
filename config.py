@@ -155,6 +155,18 @@ def load_settings() -> Settings:
 settings = load_settings()
 
 
+# ------------------------------------------------------------------ crypto pay
+# CryptoBot (Crypto Pay API) — automated USDT payouts for girls.
+# The token comes from @CryptoBot → "Create App". Empty = crypto features off.
+CRYPTO_PAY_TOKEN: str = os.getenv("CRYPTO_PAY_TOKEN", "").strip()
+# 100 credits == 1 USDT. Used for crypto invoices and girl payouts.
+CREDITS_PER_USDT: int = _env_int("CREDITS_PER_USDT", 100) or 100
+# Credits a girl earns for every successfully completed 18+ chat.
+EARN_CREDITS_PER_CHAT: int = _env_int("EARN_CREDITS_PER_CHAT", 100)
+# Days a girl must wait between payouts (cooldown).
+PAYOUT_COOLDOWN_DAYS: int = _env_int("PAYOUT_COOLDOWN_DAYS", 10)
+
+
 def is_admin(user_id: int | None) -> bool:
     """True when ``user_id`` belongs to a configured admin."""
     return user_id is not None and user_id in settings.admin_ids

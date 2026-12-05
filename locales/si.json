@@ -151,12 +151,10 @@
   "adult.searching": "⏳ හොයනවා... Girl කෙනෙක් accept කරන්න ඉන්නවා.",
   "adult.error_refunded": "❌ සම්බන්ධ වෙන්න බැරි වුණා. credits {price} ආපහු ලැබුණා.",
   "adult.no_accept_refunded": "❌ Girl accept කළේ නෑ. credits {price} ආපහු ලැබුණා.",
-
   "menu.set_price": "💲 මිලක් නියම කරන්න",
   "earn.price_prompt": "💲 <b>ඔයාගේ මිල නියම කරන්න</b>\n\nදැන්: <b>{current}</b> ⭐\nඑක session එකකට ගන්න Stars ප්‍රමාණය එවන්න.\n\n<b>Tip:</b> 🇱🇰 Sinhala = LKR ⭐ | 🇬🇧 English = USD ⭐\n/cancel දැනට තියෙන මිල තියාගන්න.",
   "earn.price_saved": "✅ මිල <b>{price}</b> ⭐ විදිහට set කළා.",
   "earn.price_bad": "❌ වැරදි අංකයක්. අංකයක් එවන්න (උදා: 100).",
-
   "tip.send": "💎 Tip එකක් දෙන්න",
   "tip.menu": "💎 <b>Tip එකක් දෙන්න</b>\n\nStars ප්‍රමාණයක් තෝරන්න. කෙල්ලට <b>90%</b>, ප්ලැට්ෆෝම් එකට 10%.",
   "tip.chose": "💎 <b>{amount}⭐ tip එකක් දෙන්නද?</b>\n\nඔයා {amount} Stars ගෙවනවා. කෙල්ලට {net}⭐ ලැබෙනවා.",
@@ -166,14 +164,12 @@
   "tip.received": "💎 <b>Tip එකක් ලැබුණා!</b>\n\n{stars}⭐ → {net}⭐ (10% fee ගියාට පස්සේ)",
   "tip.sent": "✅ <b>Tip එක යැව්වා!</b>\n{stars}⭐ යැව්වා. කෙල්ලට {net}⭐ ලැබෙනවා.",
   "tip.no_chat": "❌ ඔයා දැනට chat එකක නෑ.",
-
   "onboard.dob_prompt": "📅 <b>ඔයාගේ උපන්දිනය ඇතුල් කරන්න</b>\\n\\nFormat: <code>DD/MM/YYYY</code>\\nඔයා <b>18 හෝ ඊට වැඩි</b> විය යුතුයි.",
   "onboard.dob_bad": "❌ වැරදි දිනය. <code>DD/MM/YYYY</code> format එක පාවිච්චි කරන්න.",
   "onboard.underage": "❌ සාමුවෙන්න, ඔයාගේ වයස 18ට අඩුයි. මේ bot එක පාවිච්චි කරන්න බෑ.",
   "onboard.verified": "✅ වයස තහවුරු වුණා. ඔයාගේ වයස <b>{age}</b>.",
   "onboard.lang_prompt": "🌐 <b>ඔයාගේ chat භාෂාව තෝරන්න</b>\\n\\nමේ භාෂාවෙන් තමා partners ලා match වෙන්නේ.",
   "onboard.lang_saved": "✅ භාෂාව <b>{name}</b> ලෙස set කළා.",
-
   "session.stay_online": "🔵 නැවත Online වෙන්න",
   "session.go_offline": "🔴 Offline වෙන්න",
   "session.chat_ended": "Chat එක ඉවරයි. ඔයාට කරන්න ඕනේ මොකක්ද?",
@@ -184,6 +180,28 @@
   "session.idle_online_kept": "✅ හරි, ඔන්ලයින් ඉන්නවා!",
   "session.idle_offline": "🔴 ඔයාව offline කළා. ආයෙ ඔන්ලයින් වෙන්න Earn → 🟢 Go Online.",
   "session.idle_timeout": "⏱ <b>පිළිතුරක් නෑ — offline වෙනවා.</b>\\nආයෙ ඔන්ලයින් වෙන්න Earn → 🟢 Go Online.",
-
-  "normal.retrying": "🔎 තවම හොයනවා… අපි partner කෙනෙක් හොයාගන්නම්."
+  "normal.retrying": "🔎 තවම හොයනවා… අපි partner කෙනෙක් හොයාගන්නම්.",
+  "menu.redeem_now": "💸 දැන් Redeem කරන්න",
+  "menu.redeem_locked": "⏳ Redeem Locked",
+  "menu.setup_crypto": "🤖 CryptoBot සකසන්න",
+  "btn.pay_crypto": "💎 Crypto වලින් ගෙවන්න",
+  "adult.crypto_invoice": "💎 <b>Crypto වලින් ගෙවන්න</b>\n\n18+ chat පටන් ගන්න CryptoBot හරහා <b>{usdt:.2f} USDT</b> යවන්න.\nගෙවන්න පහළ බොත්තම ඔබන්න.\n<i>100 Stars ≈ 1 USDT.</i>",
+  "adult.crypto_button": "💎 {usdt:.2f} USDT ගෙවන්න",
+  "adult.crypto_expired": "⌛ Crypto invoice කල් ඉකුත් වුණා. නැවත 18+ Chat ඔබන්න.",
+  "adult.crypto_timeout": "⌛ ගෙවීම තහවුරු වෙලා නෑ. ඔයා ගෙවලා නම් ටිකකින් එකතු වෙනවා.",
+  "adult.crypto_disabled": "💎 Crypto ගෙවීම් සකසලා නෑ. Stars වලින් ගෙවන්න.",
+  "adult.crypto_error": "❌ Crypto invoice හදන්න බැරි වුණා. නැවත උත්සාහ කරන්න නැත්නම් Stars පාවිච්චි කරන්න.",
+  "earnings.header": "💰 <b>මගේ Earnings</b>",
+  "earnings.credits": "මුළු Credits: <b>{credits}</b>",
+  "earnings.usdt": "ආසන්න වටිනාකම: <b>{usdt:.2f}</b> USDT",
+  "earnings.start": "Earn කරන්න chat පටන් ගන්න!",
+  "earnings.next": "ඊළඟ payout: දින <b>{days}</b>, පැය <b>{hours}</b>.",
+  "earnings.ready": "✅ <b>Payout එකට සූදානම්!</b>",
+  "earnings.zero": "ඔයාට credits 0ක්.",
+  "earnings.redeemed": "✅ Payout එක ඔයාගේ CryptoBot ට යැව්වා! ({usdt:.2f} USDT)",
+  "earnings.failed": "❌ Payout එක අසාර්ථක. ඔයා @CryptoBot start කරලා නැවත උත්සාහ කරන්න.",
+  "earnings.alerts.locked": "⏳ Payout තවම lock. ටිකක් ඉන්න.",
+  "earnings.alerts.none": "ඔයාට credits 0ක්.",
+  "earnings.alerts.busy": "⏳ Payout එකක් දැනටමත් කෙරෙනවා.",
+  "earnings.admin": "💰 Payout එක {who} ට යැව්වා ({usdt:.2f} USDT)."
 }

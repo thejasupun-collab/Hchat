@@ -725,6 +725,10 @@ async def cb_payout_pay(callback: CallbackQuery, session, bot: Bot) -> None:
         entry.status = "paid"
         entry.paid_at = utcnow()
         entry.paid_by = callback.from_user.id
+    # Keep the automated CryptoBot balance in sync so a girl can never be paid
+    # twice (once by an admin here, once by redeem_now).
+    host.total_credits = 0
+    host.last_payout_date = utcnow()
     await session.commit()
     await admin_ops.log_action(
         session, callback.from_user.id, "payout", host_tg, f"{total} credits"

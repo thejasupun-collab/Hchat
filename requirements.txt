@@ -10,3 +10,5 @@ asyncpg>=0.30,<1.0
 # FSM storage (Redis)
 redis>=5.0,<7.0
 
+# Crypto payouts (CryptoBot / Crypto Pay API)
+aiocryptopay>=0.4.8,<0.5

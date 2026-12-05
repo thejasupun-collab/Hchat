@@ -20,6 +20,9 @@ EXTRA_COLUMNS: dict[str, dict[str, str]] = {
         "language_set_at": "TIMESTAMP",
         "idle_check_at": "TIMESTAMP",
         "price_stars": "INTEGER DEFAULT 0",
+        "total_credits": "INTEGER DEFAULT 0",
+        "first_earn_date": "TIMESTAMP",
+        "last_payout_date": "TIMESTAMP",
     },
 }
 

@@ -11,7 +11,8 @@ import asyncio
 import os
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -26,10 +27,12 @@ from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.types import CallbackQuery, Chat, Message, User as TgUser  # noqa: E402
 from sqlalchemy import func, inspect, select  # noqa: E402
 
+import config as config_mod  # noqa: E402
 from config import env_seeds  # noqa: E402
 from database import Database  # noqa: E402
 from handlers import adult_chat  # noqa: E402
 from handlers import chat as chat_handlers  # noqa: E402
+from handlers import girl as girl_handlers  # noqa: E402
 from handlers import rating  # noqa: E402
 from middlewares.relay import RelayMiddleware  # noqa: E402
 from models import (  # noqa: E402
@@ -209,6 +212,13 @@ async def run() -> None:
     check("session ended", ended is not None and ended.is_active is False)
 
     async with db.session() as session:
+        host_row = await matching.get_user(session, 600)
+    check(
+        "ended 18+ chat credits the girl 100",
+        host_row.total_credits == 100 and host_row.first_earn_date is not None,
+    )
+
+    async with db.session() as session:
         payment = await payments.record_payment(
             session,
             user_db_id=guy_id,
@@ -249,6 +259,83 @@ async def run() -> None:
         ).scalars().first()
     check("girl earns 75% of spend", last is not None and last.amount == 75)
     await sessions.end_chat(db, chat2.id, "stop")
+
+    async with db.session() as session:
+        host_row = await matching.get_user(session, 600)
+    check("second ended chat adds 100 more credits", host_row.total_credits == 200)
+
+    # ------------------------------------------- automated CryptoBot payout
+    # Put her past the cooldown so redeem_now is allowed.
+    async with db.session() as session:
+        host_row = await matching.get_user(session, 600)
+        host_row.last_payout_date = datetime.now(timezone.utc) - timedelta(days=11)
+        await session.commit()
+
+    class _FakeCryptoPay:
+        ok = False
+        calls: list = []
+
+        def __init__(self, token, network=None):
+            self.token = token
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def close(self):
+            return None
+
+        async def transfer(self, **kwargs):
+            type(self).calls.append(kwargs)
+            if not type(self).ok:
+                raise RuntimeError("crypto-api-down")
+            return SimpleNamespace(status="completed", amount=kwargs["amount"])
+
+    orig_client = girl_handlers.AioCryptoPay
+    orig_token = config_mod.CRYPTO_PAY_TOKEN
+    girl_handlers.AioCryptoPay = _FakeCryptoPay
+    config_mod.CRYPTO_PAY_TOKEN = "test:crypto"
+    try:
+        _FakeCryptoPay.ok = False
+        async with db.session() as session:
+            await girl_handlers.cb_redeem_now(callback("redeem_now", 600), session, "en")
+        async with db.session() as session:
+            host_row = await matching.get_user(session, 600)
+        check("failed payout keeps credits", host_row.total_credits == 200)
+
+        _FakeCryptoPay.ok = True
+        async with db.session() as session:
+            await girl_handlers.cb_redeem_now(callback("redeem_now", 600), session, "en")
+        async with db.session() as session:
+            host_row = await matching.get_user(session, 600)
+            still_pending = int(
+                await session.scalar(
+                    select(func.count(HostEarning.id)).where(
+                        HostEarning.host_id == host_row.id,
+                        HostEarning.status == "pending",
+                    )
+                )
+                or 0
+            )
+        check(
+            "successful payout deducts all credits",
+            host_row.total_credits == 0 and host_row.last_payout_date is not None,
+        )
+        check("payout settles pending ledger", still_pending == 0)
+        last_call = _FakeCryptoPay.calls[-1]
+        check(
+            "payout uses spend_id + comment (not description)",
+            last_call.get("asset") == "USDT"
+            and float(last_call.get("amount", 0)) == 2.0
+            and "spend_id" in last_call
+            and last_call.get("comment") == "Chat earnings"
+            and "description" not in last_call,
+        )
+    finally:
+        girl_handlers.AioCryptoPay = orig_client
+        config_mod.CRYPTO_PAY_TOKEN = orig_token
 
     # ------------------------------------------------------------ payment payload
     new_payload = payments.build_payload(100, "si", 600)

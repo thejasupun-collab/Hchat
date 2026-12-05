@@ -10,6 +10,7 @@ from typing import Optional
 from aiogram import Bot
 from sqlalchemy import delete, select, update
 
+from config import EARN_CREDITS_PER_CHAT
 from database import Database
 from keyboards import idle_check_keyboard, rating_keyboard, stay_online_keyboard
 from models import (
@@ -35,6 +36,10 @@ from services.settings import runtime
 log = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_SECONDS = 30
+
+# Reasons that count as a *successful* end of a paid 18+ session. A crash
+# (``restart``) or a host abandoning the chat (``host_offline``) does not pay.
+SUCCESS_END_REASONS = {"timeout", "stop", "partner_left"}
 
 END_KEYS = {
     "timeout": "session.end_timeout",
@@ -135,6 +140,27 @@ async def end_chat(db: Database, chat_id: int, reason: str) -> Optional[Chat]:
                 user.idle_check_at = None
             else:
                 user.status = STATUS_OFFLINE
+
+        # A successfully completed 18+ chat credits the host. Safe against
+        # double-crediting because end_chat runs at most once per chat (it
+        # returns early when the chat is already inactive).
+        if (
+            chat.chat_type == CHAT_ADULT
+            and reason in SUCCESS_END_REASONS
+            and chat.girl_id is not None
+        ):
+            host = await session.get(User, chat.girl_id)
+            if host is not None and host.role == ROLE_GIRL:
+                host.total_credits += EARN_CREDITS_PER_CHAT
+                if host.first_earn_date is None:
+                    host.first_earn_date = utcnow()
+                log.info(
+                    "Host %s +%d credits (balance %d) for chat #%s",
+                    host.telegram_id,
+                    EARN_CREDITS_PER_CHAT,
+                    host.total_credits,
+                    chat.id,
+                )
 
         # Also remove both users from the MatchQueue to prevent stale queue entries.
         await session.execute(

@@ -151,12 +151,10 @@
   "adult.searching": "⏳ Searching... Waiting for girl to accept.",
   "adult.error_refunded": "❌ Error connecting. {price} credits refunded.",
   "adult.no_accept_refunded": "❌ Girl did not accept. {price} credits refunded.",
-
   "menu.set_price": "💲 Set price",
   "earn.price_prompt": "💲 <b>Set your price</b>\n\nCurrent: <b>{current}</b> ⭐\nSend the number of Stars you want to charge per session.\n\n<b>Tip:</b> Sinhala = LKR → ⭐ | English = USD → ⭐\n/cancel to keep the current price.",
   "earn.price_saved": "✅ Price set to <b>{price}</b> ⭐ per session.",
   "earn.price_bad": "❌ Invalid number. Send a whole number (e.g. 100).",
-
   "tip.send": "💎 Tip",
   "tip.menu": "💎 <b>Send a Tip</b>\n\nChoose an amount in Stars. The girl gets <b>90%</b>, 10% goes to the platform.",
   "tip.chose": "💎 <b>Confirm tip of {amount}⭐</b>\n\nYou'll pay {amount} Stars. The girl receives {net}⭐.",
@@ -166,14 +164,12 @@
   "tip.received": "💎 <b>You received a tip!</b>\n\n{stars}⭐ → {net}⭐ (after 10% fee)",
   "tip.sent": "✅ <b>Tip sent!</b>\n{stars}⭐ sent. The girl gets {net}⭐.",
   "tip.no_chat": "❌ You are not in an active chat.",
-
   "onboard.dob_prompt": "📅 <b>Enter your date of birth</b>\\n\\nFormat: <code>DD/MM/YYYY</code>\\nYou must be <b>18 or older</b> to use this bot.",
   "onboard.dob_bad": "❌ Invalid date. Use format <code>DD/MM/YYYY</code>",
   "onboard.underage": "❌ Sorry, you must be 18 or older to use this bot.",
   "onboard.verified": "✅ Age verified. You are <b>{age}</b> years old.",
   "onboard.lang_prompt": "🌐 <b>Choose your chat language</b>\\n\\nThis language will be used for matching you with partners.",
   "onboard.lang_saved": "✅ Language set to <b>{name}</b>.",
-
   "session.stay_online": "🔵 Stay Online",
   "session.go_offline": "🔴 Go Offline",
   "session.chat_ended": "Chat ended. What would you like to do?",
@@ -184,6 +180,28 @@
   "session.idle_online_kept": "✅ Great, staying online!",
   "session.idle_offline": "🔴 You've been set offline. Use Earn → Go Online to come back.",
   "session.idle_timeout": "⏱ <b>No response — going offline.</b>\\nUse 📛 Earn → 🟢 Go Online to come back.",
-
-  "normal.retrying": "🔎 Still searching… we'll keep looking for a partner."
+  "normal.retrying": "🔎 Still searching… we'll keep looking for a partner.",
+  "menu.redeem_now": "💸 Redeem Now",
+  "menu.redeem_locked": "⏳ Redeem Locked",
+  "menu.setup_crypto": "🤖 Setup CryptoBot",
+  "btn.pay_crypto": "💎 Pay with Crypto",
+  "adult.crypto_invoice": "💎 <b>Pay with Crypto</b>\n\nSend <b>{usdt:.2f} USDT</b> via CryptoBot to start your 18+ chat.\nTap the button below to pay.\n<i>100 Stars ≈ 1 USDT.</i>",
+  "adult.crypto_button": "💎 Pay {usdt:.2f} USDT",
+  "adult.crypto_expired": "⌛ Crypto invoice expired. Tap 18+ Chat to try again.",
+  "adult.crypto_timeout": "⌛ Payment not confirmed yet. If you already paid, it will be credited shortly.",
+  "adult.crypto_disabled": "💎 Crypto payments are not configured yet. Please pay with Stars.",
+  "adult.crypto_error": "❌ Could not create the crypto invoice. Please try again or use Stars.",
+  "earnings.header": "💰 <b>My Earnings</b>",
+  "earnings.credits": "Total Credits: <b>{credits}</b>",
+  "earnings.usdt": "Equivalent to: <b>{usdt:.2f}</b> USDT",
+  "earnings.start": "Start chatting to earn!",
+  "earnings.next": "Next payout in: <b>{days}</b> days, <b>{hours}</b> hours.",
+  "earnings.ready": "✅ <b>Ready for Payout!</b>",
+  "earnings.zero": "You have 0 credits.",
+  "earnings.redeemed": "✅ Payout sent to your CryptoBot! ({usdt:.2f} USDT)",
+  "earnings.failed": "❌ Payout failed. Ensure you started @CryptoBot and try again.",
+  "earnings.alerts.locked": "⏳ Payout is locked. Please wait.",
+  "earnings.alerts.none": "You have 0 credits.",
+  "earnings.alerts.busy": "⏳ A payout is already in progress.",
+  "earnings.admin": "💰 Payout sent to {who} ({usdt:.2f} USDT)."
 }

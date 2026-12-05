@@ -6,7 +6,11 @@ Only girls see this entry (``girl:earn``); everyone else is a normal user.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
+from html import escape
 
+import config
+from aiocryptopay import AioCryptoPay
 from aiogram import F, Router
 from aiogram.filters import BaseFilter, Command
 from aiogram.types import CallbackQuery, Message
@@ -14,7 +18,13 @@ from sqlalchemy import func, select
 
 from database import Database
 from handlers.start import get_or_create_user
-from keyboards import LANGUAGES, cancel_keyboard, earn_menu, girl_language_keyboard
+from keyboards import (
+    LANGUAGES,
+    cancel_keyboard,
+    earn_menu,
+    earnings_keyboard,
+    girl_language_keyboard,
+)
 from models import (
     ROLE_GIRL,
     STATUS_AVAILABLE,
@@ -24,6 +34,7 @@ from models import (
 )
 from services import matching, sessions
 from services.i18n import language_name, t
+from services.notify import notify_admins
 from services.settings import runtime
 
 log = logging.getLogger(__name__)
@@ -31,6 +42,8 @@ router = Router(name="girl")
 
 # Track which girls are in "set price" mode.
 _setting_price: set[int] = set()
+# Guard against a double-tap starting two payouts for the same girl.
+_redeeming: set[int] = set()
 
 
 class _PriceInputFilter(BaseFilter):
@@ -50,6 +63,20 @@ async def _earned(session, user_id: int, status: str) -> int:
         HostEarning.host_id == user_id, HostEarning.status == status
     )
     return int(await session.scalar(stmt) or 0)
+
+
+def _as_aware(value):
+    """SQLite returns naive datetimes; make them safe to compare with now()."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _usdt_amount(credits: int) -> float:
+    """Credits -> USDT (100 credits == 1 USDT by default)."""
+    return round(credits / max(1, config.CREDITS_PER_USDT), 2)
 
 
 async def _send_panel(
@@ -175,27 +202,148 @@ async def cb_offline(
 
 @router.callback_query(F.data == "me:earnings")
 async def cb_earnings(callback: CallbackQuery, session, lang: str) -> None:
+    """Girl's earnings dashboard with the 10-day payout countdown."""
     user = await get_or_create_user(session, callback.from_user)
     if user.role != ROLE_GIRL:
         await callback.answer(t(lang, "earn.only_girls"), show_alert=True)
         return
 
-    pending = await _earned(session, user.id, "pending")
-    paid = await _earned(session, user.id, "paid")
     await callback.answer()
+    credits = user.total_credits
+    usdt = _usdt_amount(credits)
+    base = _as_aware(user.last_payout_date or user.first_earn_date)
+
+    lines = [
+        t(lang, "earnings.header"),
+        "",
+        t(lang, "earnings.credits", credits=credits),
+        t(lang, "earnings.usdt", usdt=usdt),
+        "",
+    ]
+
+    if base is None:
+        lines.append(t(lang, "earnings.start"))
+        state = "none"
+    elif credits <= 0:
+        lines.append(t(lang, "earnings.zero"))
+        state = "none"
+    else:
+        next_payout = base + timedelta(days=config.PAYOUT_COOLDOWN_DAYS)
+        now = datetime.now(timezone.utc)
+        if now < next_payout:
+            delta = next_payout - now
+            lines.append(
+                t(lang, "earnings.next", days=delta.days, hours=delta.seconds // 3600)
+            )
+            state = "locked"
+        else:
+            lines.append(t(lang, "earnings.ready"))
+            state = "ready"
+
     await callback.message.answer(
-        t(
-            lang,
-            "earnings.text",
-            pending=pending,
-            paid=paid,
-            total=user.total_earnings,
-            trust=user.trust_score,
-            minimum=runtime.get_int("payout_minimum"),
-            percent=runtime.get_int("host_earning_percent"),
-        ),
-        reply_markup=earn_menu(lang, user.is_online),
+        "\n".join(lines), reply_markup=earnings_keyboard(lang, state=state)
     )
+
+
+@router.callback_query(F.data == "redeem_locked")
+async def cb_redeem_locked(callback: CallbackQuery, lang: str) -> None:
+    await callback.answer(t(lang, "earnings.alerts.locked"), show_alert=True)
+
+
+@router.callback_query(F.data == "redeem_now")
+async def cb_redeem_now(callback: CallbackQuery, session, lang: str) -> None:
+    """Send the girl's whole credit balance to her CryptoBot wallet.
+
+    Credits are only deducted after the CryptoBot transfer succeeds; any error
+    leaves the balance untouched so nothing is ever lost.
+    """
+    user = await get_or_create_user(session, callback.from_user)
+    if user.role != ROLE_GIRL:
+        await callback.answer(t(lang, "earn.only_girls"), show_alert=True)
+        return
+    if user.telegram_id in _redeeming:
+        await callback.answer(t(lang, "earnings.alerts.busy"), show_alert=True)
+        return
+
+    base = _as_aware(user.last_payout_date or user.first_earn_date)
+    now = datetime.now(timezone.utc)
+    if base is None or user.total_credits <= 0:
+        await callback.answer(t(lang, "earnings.alerts.none"), show_alert=True)
+        return
+    if now < base + timedelta(days=config.PAYOUT_COOLDOWN_DAYS):
+        await callback.answer(t(lang, "earnings.alerts.locked"), show_alert=True)
+        return
+
+    _redeeming.add(user.telegram_id)
+    try:
+        credits = user.total_credits
+        usdt_amount = _usdt_amount(credits)
+        # A stable per-cycle spend_id makes the transfer idempotent: retrying
+        # after a timeout can never pay twice (CryptoBot dedupes on spend_id).
+        spend_id = f"payout_{user.id}_{int(base.timestamp())}"
+        try:
+            token = (config.CRYPTO_PAY_TOKEN or "").strip()
+            if not token:
+                raise RuntimeError("CRYPTO_PAY_TOKEN is not configured")
+            async with AioCryptoPay(token=token) as client:
+                await client.transfer(
+                    user_id=user.telegram_id,
+                    asset="USDT",
+                    amount=usdt_amount,
+                    spend_id=spend_id,
+                    comment="Chat earnings",
+                )
+        except Exception:  # noqa: BLE001 - never deduct on a failed payout
+            log.exception("Crypto payout failed for %s", user.telegram_id)
+            try:
+                await callback.message.edit_text(t(lang, "earnings.failed"))
+            except Exception:  # message may be too old to edit
+                await callback.message.answer(t(lang, "earnings.failed"))
+            await callback.answer()
+            return
+
+        # Success: deduct, start the next cooldown and settle the legacy ledger
+        # so an admin payout can never pay the same credits twice.
+        paid_at = datetime.now(timezone.utc)
+        user.total_credits = 0
+        user.last_payout_date = paid_at
+        pending = list(
+            (
+                await session.execute(
+                    select(HostEarning).where(
+                        HostEarning.host_id == user.id, HostEarning.status == "pending"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for entry in pending:
+            entry.status = "paid"
+            entry.paid_at = paid_at
+        await session.commit()
+
+        who = escape(
+            f"@{user.username}"
+            if user.username
+            else (user.full_name or str(user.telegram_id))
+        )
+        try:
+            await callback.message.edit_text(
+                t(lang, "earnings.redeemed", usdt=usdt_amount),
+                reply_markup=earnings_keyboard(lang, state="none"),
+            )
+        except Exception:  # message may be too old to edit
+            await callback.message.answer(
+                t(lang, "earnings.redeemed", usdt=usdt_amount),
+                reply_markup=earnings_keyboard(lang, state="none"),
+            )
+        await callback.answer()
+        await notify_admins(
+            callback.bot, t(lang, "earnings.admin", who=who, usdt=usdt_amount)
+        )
+    finally:
+        _redeeming.discard(user.telegram_id)
 
 
 @router.message(Command("earn"))
