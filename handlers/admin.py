@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
+import io
 import logging
 from html import escape
 
@@ -11,7 +13,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import func, select, update
 
@@ -397,6 +399,44 @@ async def cb_adm_unban_quick(callback: CallbackQuery, session, bot: Bot) -> None
     await admin_ops.log_action(session, callback.from_user.id, "unban", target, "panel")
     await callback.answer("✅")
     await _reply(callback, result, reply_markup=admin_users())
+
+
+# ------------------------------------------------------------- user export
+@router.callback_query(F.data == "admin:export_users")
+async def cb_export_users(callback: CallbackQuery, session, bot: Bot) -> None:
+    """Export every user's info as a CSV file and send it to the admin."""
+    rows = await admin_ops.export_users(session)
+    await callback.answer()
+
+    if not rows:
+        await _reply(
+            callback, "ℹ️ Export කරන්න user කෙනෙක් නෑ.", reply_markup=admin_users()
+        )
+        return
+
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=list(admin_ops.USER_EXPORT_FIELDS))
+    writer.writeheader()
+    writer.writerows(rows)
+    document = BufferedInputFile(
+        buffer.getvalue().encode("utf-8"),
+        filename=f"hchat_users_{utcnow():%Y%m%d_%H%M}.csv",
+    )
+
+    try:
+        await bot.send_document(
+            callback.from_user.id,
+            document,
+            caption=f"📥 <b>{len(rows)}</b> users exported.",
+        )
+    except TelegramAPIError:
+        log.exception("User export send failed")
+        await _reply(callback, "⚠️ File එක යවන්න බැරි වුණා.", reply_markup=admin_users())
+        return
+
+    await admin_ops.log_action(
+        session, callback.from_user.id, "export_users", "csv", f"{len(rows)} rows"
+    )
 
 
 # ---------------------------------------------------------------------- queue

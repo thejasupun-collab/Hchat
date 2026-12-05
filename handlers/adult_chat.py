@@ -218,6 +218,9 @@ async def _charge_credits(
             credits=user.credits,
         )
     )
+    # Run the search as a tracked background task (asyncio.create_task under the
+    # hood via services.tasks.spawn) so the 60s accept window is never
+    # garbage-collected or cancelled mid-flight.
     spawn(
         adult_flow.run_host_search(
             bot,

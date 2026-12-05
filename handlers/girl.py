@@ -139,6 +139,7 @@ async def cb_online(callback: CallbackQuery, session, lang: str) -> None:
 
     user.is_online = True
     user.status = STATUS_AVAILABLE
+    user.last_seen_at = utcnow()
     await session.commit()
 
     await callback.answer("🟢")

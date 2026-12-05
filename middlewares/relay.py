@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable
 
-from aiogram import BaseMiddleware
+from aiogram import BaseMiddleware, Bot
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.types import Message, TelegramObject
 
 from models import User
 from services import matching
+from services.settings import runtime
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +64,9 @@ class RelayMiddleware(BaseMiddleware):
         if chat is None:
             return False
 
+        # Mirror every in-chat message (text + media) into the moderation group.
+        await _mirror_to_log(bot, message)
+
         partner_db_id = chat.girl_id if chat.guy_id == user_row.id else chat.guy_id
         if partner_db_id is None:
             return False
@@ -83,3 +87,32 @@ class RelayMiddleware(BaseMiddleware):
                 exc,
             )
         return True
+
+
+async def _mirror_to_log(bot: Bot, message: Message) -> None:
+    """Copy a relayed message (text + media) into the configured log group.
+
+    Best effort: any failure is logged and swallowed so a misconfigured or
+    unreachable group can never break the actual chat. The group id lives in
+    the ``log_chat_id`` runtime setting (admin panel → Ops → 📥 Chat log group).
+    """
+    raw = runtime.get_str("log_chat_id").strip()
+    if not raw:
+        return
+    try:
+        chat_id = int(raw)
+    except ValueError:
+        log.warning("Invalid log_chat_id setting: %r", raw)
+        return
+
+    who = message.from_user.id if message.from_user else "?"
+    header = f"👤 <code>{who}</code> · 💬 chat <code>{message.chat.id}</code>"
+    try:
+        await bot.send_message(chat_id, header)
+        await bot.copy_message(
+            chat_id=chat_id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+    except TelegramAPIError as exc:
+        log.warning("Log-group mirror to %s failed: %s", chat_id, exc)

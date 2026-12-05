@@ -360,6 +360,10 @@ async def run() -> None:
         "normal: message relayed to partner",
         ("CopyMessage", 703) in bot.session.calls,
     )
+    check(
+        "normal: message mirrored to log group",
+        ("CopyMessage", -1005835547522) in bot.session.calls,
+    )
 
     async with db.session() as session:
         snapshot = await admin_ops.dashboard(session)
@@ -368,6 +372,18 @@ async def run() -> None:
     check("dashboard query", snapshot["total_users"] >= 2)
     check("health query", health["db_ok"] is True)
     check("user lookup", found is not None and found["user"].telegram_id == 500)
+
+    async with db.session() as session:
+        export_rows = await admin_ops.export_users(session)
+    check(
+        "user export rows",
+        len(export_rows) >= 2
+        and {"telegram_id", "status", "credits"} <= set(export_rows[0]),
+    )
+    check(
+        "log group setting seeded",
+        runtime.get_str("log_chat_id") == "-1005835547522",
+    )
 
     # ------------------------------------------------------------------ referrals
     async with db.session() as session:

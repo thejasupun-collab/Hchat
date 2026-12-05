@@ -53,6 +53,7 @@ class Settings:
     force_join_enabled: int = 1
     required_channel: str = "@hiddenchatlk"
     redeem_enabled: int = 1
+    log_chat_id: str = "-1005835547522"
 
     @property
     def primary_admin_id(self) -> int:
@@ -92,6 +93,7 @@ def env_seeds() -> dict[str, Any]:
             os.getenv("REQUIRED_CHANNEL", "").strip() or "@hiddenchatlk"
         ),
         "redeem_enabled": _seed_int("REDEEM_ENABLED", 1),
+        "log_chat_id": os.getenv("LOG_CHAT_ID", "").strip() or "-1005835547522",
     }
 
 

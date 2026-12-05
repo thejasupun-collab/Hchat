@@ -129,6 +129,11 @@ SPECS: dict[str, SettingSpec] = {
         "broadcast_delay_ms", "int", 50, 20, 1000, "📢 Broadcast delay (ms)",
         "Flood limit එකට හසු නොවෙන්න", group="ops",
     ),
+    "log_chat_id": SettingSpec(
+        "log_chat_id", "str", "-1005835547522", label="📥 Chat log group",
+        hint="සියලු chats/images මේ group එකට copy වෙනවා (-100… group id)",
+        group="ops",
+    ),
 }
 
 

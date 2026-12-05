@@ -274,8 +274,9 @@ def admin_users() -> InlineKeyboardMarkup:
     builder.button(text="🚩 Reports", callback_data="admin:reports")
     builder.button(text="🚫 Ban user", callback_data="admin:ban")
     builder.button(text="✅ Unban user", callback_data="admin:unban")
+    builder.button(text="📥 Download user info", callback_data="admin:export_users")
     builder.button(text="⬅️ Back", callback_data="admin:home")
-    builder.adjust(2, 2, 2, 1)
+    builder.adjust(2, 2, 2, 1, 1)
     return builder.as_markup()
 
 

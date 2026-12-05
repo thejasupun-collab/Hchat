@@ -89,8 +89,14 @@ async def _send_and_track_offer(
     host: User,
     language: str,
     offer_token: str,
-) -> None:
-    """Send offer and store the message_id for later deletion."""
+) -> bool:
+    """Send the Accept/Ignore offer to one host and store its message id.
+
+    Returns ``True`` only when Telegram accepted the message. Silently
+    swallowing failures here is exactly what left an online, available girl
+    without the offer while the paid guy kept waiting — every failure is now
+    logged and surfaced to the caller.
+    """
     host_lang = host.ui_language or "en"
     try:
         msg = await bot.send_message(
@@ -106,8 +112,10 @@ async def _send_and_track_offer(
         offer_obj = offers.get(offer_token)
         if offer_obj is not None:
             offer_obj.message_id = msg.message_id
-    except TelegramAPIError:
-        pass
+        return True
+    except Exception as e:
+        logging.error(f"Failed to send match to girl {host.telegram_id}: {e}")
+        return False
 
 
 async def _no_hosts_found(
@@ -117,7 +125,12 @@ async def _no_hosts_found(
     language: str,
     payment_id: Optional[int] = None,
 ) -> None:
-    """Handle the case where no host could be found."""
+    """No host could be found or reached — refund and tell the guy.
+
+    Every no-host path funnels through here: the amount is returned to the
+    guy's credits (via ``settle_unmatched``) and he always gets the explicit
+    failure message the product owner asked for.
+    """
     if payment_id is not None:
         await payments.settle_unmatched(bot, db, payment_id)
     else:
@@ -126,6 +139,12 @@ async def _no_hosts_found(
             guy_telegram_id,
             t(await _lang_of(db, guy_telegram_id), "adult.no_host_accepted"),
         )
+    price = runtime.get_int("adult_price_stars")
+    await notify(
+        bot,
+        guy_telegram_id,
+        f"❌ Error connecting to a girl. {price} Stars saved as Credits.",
+    )
 
 
 async def _claim_specific(
@@ -135,7 +154,8 @@ async def _claim_specific(
     host = await matching.get_user(session, telegram_id)
     if host is None or host.role != ROLE_GIRL or host.is_banned:
         return None
-    if not host.is_online or host.status != STATUS_AVAILABLE or host.language != language:
+    # TEMP: language filter disabled — match on online + available only.
+    if not host.is_online or host.status != STATUS_AVAILABLE:
         return None
 
     result = await session.execute(
@@ -206,6 +226,7 @@ async def run_host_search(
         return False
 
     # Create offers and send to ALL claimed hosts simultaneously.
+    delivered = 0
     for host in claimed_hosts:
         offer_obj = offers.create(
             guy_telegram_id,
@@ -213,9 +234,29 @@ async def run_host_search(
             language,
             search_id=search_id,
         )
-        await _send_and_track_offer(bot, host, language, offer_obj.token)
+        sent = await _send_and_track_offer(bot, host, language, offer_obj.token)
+        if sent:
+            delivered += 1
+        else:
+            # The girl never got the Accept/Ignore message — drop her offer so
+            # she is not left stuck in WAITING_ACCEPT.
+            offers.drop(offer_obj.token)
 
-    # Wait for the first accept or timeout.
+    if not delivered:
+        log.info(
+            "All %d offer(s) failed to deliver for %s (%s)",
+            len(claimed_hosts),
+            guy_telegram_id,
+            language,
+        )
+        await _release_all_hosts(db, [h.id for h in claimed_hosts])
+        await _no_hosts_found(bot, db, guy_telegram_id, language, payment_id)
+        return False
+
+    # Wait for the first accept or timeout. The 60s window is
+    # ``accept_timeout`` seconds; ``run_host_search`` itself is started with
+    # asyncio.create_task (handlers/adult_chat.py -> services.tasks.spawn) and
+    # asyncio.wait keeps strong refs to the events, so it is never GC'd.
     events = [o.event for o in offers.get_by_search(search_id) if o.event is not None]
     if events:
         done, pending = await asyncio.wait(

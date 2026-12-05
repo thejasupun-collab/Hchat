@@ -199,13 +199,20 @@ async def online_host_count(session: AsyncSession, language: str) -> int:
 async def get_all_available_hosts(
     session: AsyncSession, language: str, exclude_telegram_ids: set[int]
 ) -> list[User]:
-    """Return ALL available hosts for the given language (not just one)."""
+    """Return ALL available hosts (role=girl + status=available).
+
+    NOTE: the language filter is intentionally DISABLED for now. A paid guy was
+    stuck waiting because a girl who was online and available never got the
+    offer — so we match on role/status only. ``language`` is kept for callers
+    and tests; re-add ``User.language == language`` once matching is verified.
+    """
     stmt = select(User).where(
         User.role == ROLE_GIRL,
         User.is_online.is_(True),
         User.status == STATUS_AVAILABLE,
         User.is_banned.is_(False),
-        User.language == language,
+        # TEMP: language filter disabled — see docstring above.
+        # User.language == language,
     )
     if exclude_telegram_ids:
         stmt = stmt.where(User.telegram_id.notin_(exclude_telegram_ids))

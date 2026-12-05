@@ -364,6 +364,54 @@ async def add_credits(session: AsyncSession, user: User, delta: int) -> int:
     return user.credits
 
 
+# ------------------------------------------------------------------- exports
+USER_EXPORT_FIELDS = (
+    "telegram_id",
+    "username",
+    "full_name",
+    "role",
+    "language",
+    "ui_language",
+    "is_online",
+    "status",
+    "credits",
+    "total_earnings",
+    "trust_score",
+    "chats_count",
+    "messages",
+    "is_banned",
+    "created_at",
+    "last_seen_at",
+)
+
+
+async def export_users(session: AsyncSession) -> list[dict[str, Any]]:
+    """Every user's info as plain rows (for the admin CSV download)."""
+    stmt = select(User).order_by(User.id.asc())
+    users = (await session.execute(stmt)).scalars().all()
+    return [
+        {
+            "telegram_id": u.telegram_id,
+            "username": u.username or "",
+            "full_name": u.full_name or "",
+            "role": u.role,
+            "language": u.language,
+            "ui_language": u.ui_language,
+            "is_online": "yes" if u.is_online else "no",
+            "status": u.status,
+            "credits": u.credits,
+            "total_earnings": u.total_earnings,
+            "trust_score": u.trust_score,
+            "chats_count": u.chats_count,
+            "messages": u.messages,
+            "is_banned": "yes" if u.is_banned else "no",
+            "created_at": u.created_at.strftime("%Y-%m-%d %H:%M") if u.created_at else "",
+            "last_seen_at": u.last_seen_at.strftime("%Y-%m-%d %H:%M") if u.last_seen_at else "",
+        }
+        for u in users
+    ]
+
+
 # ------------------------------------------------------------------- queue view
 async def queue_snapshot(session: AsyncSession, limit: int = 15):
     stmt = (
