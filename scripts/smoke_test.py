@@ -485,10 +485,10 @@ async def run() -> None:
         and missing_status == redeem.STATUS_NOT_FOUND,
     )
 
-    # ------------------------------------------------- 18+ single-girl matching
-    # The old broadcast engine left a paid guy stuck ('payment in progress')
-    # whenever the offer never reached a girl. The new engine must ALWAYS refund
-    # on a failed delivery / no host / timeout, and only start a chat on accept.
+    # ---------------------------------------------------- 18+ broadcast matching
+    # When a guy pays the offer goes to EVERY online, available girl at once and
+    # the first Accept wins. The engine must ALWAYS refund on a failed delivery /
+    # empty pool / timeout, and only start a chat when a girl accepts.
     async with db.session() as session:
         guy18 = User(telegram_id=900, full_name="Guy18", role="guy", credits=0)
         girl18 = User(
@@ -538,7 +538,7 @@ async def run() -> None:
     fail_pid = await _paid(100)
     bot.session.fail_send = True
     try:
-        await adult_chat._run_single_search(
+        await adult_chat._run_broadcast_search(
             bot, db, guy_telegram_id=900, language="en",
             payment_id=fail_pid, lang="en", price=100,
         )
@@ -559,7 +559,7 @@ async def run() -> None:
         girl_row.status = STATUS_OFFLINE
         await session.commit()
     no_pid = await _paid(100)
-    await adult_chat._run_single_search(
+    await adult_chat._run_broadcast_search(
         bot, db, guy_telegram_id=900, language="en",
         payment_id=no_pid, lang="en", price=100,
     )
@@ -580,7 +580,7 @@ async def run() -> None:
         lambda key: 1 if key == "accept_timeout_seconds" else real_get_int(key)
     )
     try:
-        await adult_chat._run_single_search(
+        await adult_chat._run_broadcast_search(
             bot, db, guy_telegram_id=900, language="en",
             payment_id=to_pid, lang="en", price=100,
         )
@@ -597,19 +597,24 @@ async def run() -> None:
     # --- the girl accepts -> a real chat starts (payment consumed)
     acc_pid = await _paid(100)
     task = asyncio.create_task(
-        adult_chat._run_single_search(
+        adult_chat._run_broadcast_search(
             bot, db, guy_telegram_id=900, language="en",
             payment_id=acc_pid, lang="en", price=100,
         )
     )
-    for _ in range(100):
+    token = None
+    for _ in range(150):
         await asyncio.sleep(0.02)
-        waiting = [
-            o for o in offer_registry._offers.values() if o.host_telegram_id == 901
+        pending = [
+            o for o in offer_registry._offers.values()
+            if o.host_telegram_id == 901 and o.message_id is not None
         ]
-        if waiting:
-            waiting[0].decide(True)
+        if pending:
+            token = pending[0].token
             break
+    check("18+ broadcast reached the girl", token is not None)
+    # Drive the real callback path: the first Accept wins and deletes the rest.
+    await adult_chat.cb_offer(callback(f"offer:accept:{token}", 901), db, "en")
     await asyncio.wait_for(task, timeout=5)
     async with db.session() as session:
         guy_row = await matching.get_user(session, 900)

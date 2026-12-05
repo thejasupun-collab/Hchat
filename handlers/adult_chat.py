@@ -1,4 +1,9 @@
-"""18+ flow: age gate → language → payment → host matching → session."""
+"""18+ flow: age gate → language → payment → broadcast match → session.
+
+Matching is a *broadcast*: a paid request is offered to every online, available
+girl at once and the first girl to tap Accept wins the session (see the
+broadcast engine below). Nobody accepting inside the window refunds the guy.
+"""
 
 from __future__ import annotations
 
@@ -33,8 +38,6 @@ from models import (
     PAYMENT_REFUNDED,
     ROLE_GIRL,
     STATUS_AVAILABLE,
-    STATUS_OFFLINE,
-    STATUS_WAITING_ACCEPT,
     Payment,
     Tip,
     User,
@@ -54,10 +57,12 @@ router = Router(name="adult")
 
 # Guys with a search currently in flight — the in-memory "payment in progress"
 # lock. It is only ever a fast guard; the real safety net is the refund that
-# every failure path in ``_run_single_search`` performs.
+# every failure path in ``_run_broadcast_search`` performs.
 _active_searches: set[int] = set()
 # Fallback timeout when the admin setting is missing/zero.
 SEARCH_TIMEOUT_SECONDS = 60
+# How often the broadcast loop re-scans for girls who just came online.
+BROADCAST_INTERVAL_SECONDS = 10
 
 
 async def _clear_lock(session, state: FSMContext, user: User) -> None:
@@ -264,16 +269,232 @@ async def _refund_guy_credits(
     await notify(bot, guy_telegram_id, t(lang, key, price=amount))
 
 
-async def _release_girl(db: Database, girl_db_id: int) -> None:
-    """Put a girl who was waiting for accept back into the pool."""
+# --------------------------------------------------------------- broadcast engine
+#
+# The 18+ matcher no longer picks a single girl up front. When a guy pays we
+# BROADCAST the Accept/Ignore offer to *every* online, available girl at once
+# and the first one to tap Accept wins:
+#
+#   1. ``_run_broadcast_search`` offers the request to all available girls and
+#      stores each ``message_id`` in ``active_requests[guy_id]["message_ids"]``.
+#   2. A 10-second background loop keeps offering it to girls who come online
+#      during the 60-second window.
+#   3. The first Accept deletes the offer from every other girl, starts the
+#      chat and cancels the loop.
+#   4. If nobody accepts in time the guy is refunded, every offer message is
+#      deleted and he is told — a paid search can never get stuck.
+#
+# ``active_requests`` is the in-memory source of truth for an in-flight
+# broadcast, keyed by the guy's Telegram id:
+#
+#   active_requests[guy_id] = {
+#       "guy_telegram_id": int,
+#       "message_ids": {girl_telegram_id: message_id},
+#       "declined": set[int],          # girls who tapped Ignore
+#       "accepted": bool,              # True once a girl wins the session
+#       "event": asyncio.Event,        # fired when the search ends
+#       "task": asyncio.Task | None,   # the 10s "new girls" loop
+#       "search_id": str,
+#       "language": str,
+#       "payment_id": int | None,
+#       "price": int,
+#       "lang": str,
+#   }
+active_requests: dict[int, dict] = {}
+
+
+async def _safe_delete_message(bot: Bot, chat_id: int, message_id: int) -> None:
+    """Delete one offer message; a girl who blocked the bot must never crash us."""
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception as e:  # noqa: BLE001 - blocked / deleted chat is expected
+        log.info("Could not delete offer %s for %s: %s", message_id, chat_id, e)
+
+
+async def _delete_offer_messages(
+    bot: Bot, request: dict, *, keep: int | None = None
+) -> None:
+    """Delete the stored Accept/Ignore message from every girl in ``request``.
+
+    ``keep`` skips one girl (the winner) so her message can stay as proof she
+    took the session; every other deletion is exception-safe.
+    """
+    for girl_telegram_id, message_id in list(request["message_ids"].items()):
+        if keep is not None and girl_telegram_id == keep:
+            continue
+        await _safe_delete_message(bot, girl_telegram_id, message_id)
+
+
+async def _available_girls(
+    db: Database, language: str, exclude: set[int]
+) -> list[User]:
+    """Every ``role='girl' AND is_online AND status='available'`` girl."""
     async with db.session() as session:
-        girl = await session.get(User, girl_db_id)
-        if girl is not None and girl.status == STATUS_WAITING_ACCEPT:
-            girl.status = STATUS_AVAILABLE if girl.is_online else STATUS_OFFLINE
-            await session.commit()
+        return await matching.get_all_available_hosts(session, language, exclude)
 
 
-async def _run_single_search(
+async def _send_broadcast_offer(
+    bot: Bot, girl: User, request: dict, timeout: int
+) -> bool:
+    """Send one Accept/Ignore offer and record its message id on the request."""
+    girl_lang = girl.ui_language or "en"
+    offer_obj = offers.create(
+        request["guy_telegram_id"],
+        girl.telegram_id,
+        request["language"],
+        search_id=request["search_id"],
+    )
+    try:
+        msg = await bot.send_message(
+            girl.telegram_id,
+            t(
+                girl_lang,
+                "adult.offer_prompt",
+                language=request["language"].upper(),
+                timeout=timeout,
+            ),
+            reply_markup=accept_keyboard(offer_obj.token, girl_lang),
+        )
+    except Exception as e:  # noqa: BLE001 - a blocked girl must never crash us
+        log.error("Broadcast offer to girl %s failed: %s", girl.telegram_id, e)
+        offers.drop(offer_obj.token)
+        return False
+    offer_obj.message_id = msg.message_id
+    request["message_ids"][girl.telegram_id] = msg.message_id
+    return True
+
+
+async def _broadcast_to_new_girls(
+    bot: Bot, db: Database, request: dict, timeout: int
+) -> int:
+    """Offer the request to every available girl not already invited."""
+    exclude = set(request["message_ids"]) | request["declined"] | {
+        request["guy_telegram_id"]
+    }
+    girls = await _available_girls(db, request["language"], exclude)
+    delivered = 0
+    for girl in girls:
+        if await _send_broadcast_offer(bot, girl, request, timeout):
+            delivered += 1
+    return delivered
+
+
+async def _broadcast_new_girls_loop(bot: Bot, db: Database, request: dict) -> None:
+    """Every 10s for the accept window: invite girls who just came online."""
+    timeout = runtime.get_int("accept_timeout_seconds") or SEARCH_TIMEOUT_SECONDS
+    guy_telegram_id = request["guy_telegram_id"]
+    elapsed = 0
+    try:
+        while elapsed < timeout:
+            await asyncio.sleep(BROADCAST_INTERVAL_SECONDS)
+            elapsed += BROADCAST_INTERVAL_SECONDS
+            if guy_telegram_id not in active_requests or request["accepted"]:
+                return
+            sent = await _broadcast_to_new_girls(bot, db, request, timeout)
+            if sent:
+                log.info(
+                    "Broadcast loop offered %s to %d new girl(s)",
+                    guy_telegram_id,
+                    sent,
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - the loop must never die loudly
+        log.exception("Broadcast loop failed for %s", guy_telegram_id)
+
+
+def _end_request(guy_telegram_id: int, request: dict) -> None:
+    """Cancel the 10s loop, forget the guy and wake the waiting coroutine."""
+    task = request.get("task")
+    if task is not None and not task.done():
+        task.cancel()
+    active_requests.pop(guy_telegram_id, None)
+    event = request.get("event")
+    if event is not None:
+        event.set()
+
+
+async def _girl_language(db: Database, telegram_id: int) -> str:
+    """UI language of a girl, for delivering the 'client connected' notice."""
+    async with db.session() as session:
+        girl = await matching.get_user(session, telegram_id)
+    return (girl.ui_language if girl is not None else None) or "en"
+
+
+async def _resolve_accept(
+    bot: Bot, db: Database, request: dict, girl_telegram_id: int
+) -> None:
+    """One girl tapped Accept: delete every other offer and start the chat.
+
+    Called from the ``offer:accept:`` callback. If the chat cannot be created
+    the guy is refunded, so a failed accept never costs him credits.
+    """
+    guy_telegram_id = request["guy_telegram_id"]
+    # 1. DELETE the request message from ALL OTHER girls (exception-safe).
+    await _delete_offer_messages(bot, request, keep=girl_telegram_id)
+    request["message_ids"].pop(girl_telegram_id, None)
+
+    # 2. Set her to in_chat + create the Chat record + start the 30-min timer.
+    chat = await sessions.start_adult_chat(
+        db,
+        guy_telegram_id,
+        girl_telegram_id,
+        request["language"],
+        request["payment_id"],
+        bot=bot,
+    )
+    if chat is None:
+        await _refund_guy_credits(
+            bot,
+            db,
+            guy_telegram_id=guy_telegram_id,
+            payment_id=request["payment_id"],
+            amount=request["price"],
+            lang=request["lang"],
+            key="adult.error_refunded",
+        )
+    else:
+        # 3. Notify both sides that the session is live.
+        minutes = runtime.get_int("session_minutes")
+        await notify(
+            bot,
+            guy_telegram_id,
+            t(request["lang"], "adult.match_found", minutes=minutes),
+        )
+        await notify(
+            bot,
+            girl_telegram_id,
+            t(
+                await _girl_language(db, girl_telegram_id),
+                "adult.host_connected",
+                minutes=minutes,
+                min_rating=runtime.get_int("min_rating_for_earning"),
+                percent=runtime.get_int("host_earning_percent"),
+            ),
+        )
+
+    # 4. Cancel the loop and drop the guy from active_requests.
+    _end_request(guy_telegram_id, request)
+
+
+async def _resolve_timeout(bot: Bot, db: Database, request: dict) -> None:
+    """Nobody accepted: delete every offer message and refund the guy."""
+    guy_telegram_id = request["guy_telegram_id"]
+    await _delete_offer_messages(bot, request)
+    request["message_ids"].clear()
+    await _refund_guy_credits(
+        bot,
+        db,
+        guy_telegram_id=guy_telegram_id,
+        payment_id=request["payment_id"],
+        amount=request["price"],
+        lang=request["lang"],
+        key="adult.no_accept_refunded",
+    )
+    _end_request(guy_telegram_id, request)
+
+
+async def _run_broadcast_search(
     bot: Bot,
     db: Database,
     *,
@@ -284,40 +505,39 @@ async def _run_single_search(
     price: int,
     preferred_host_telegram_id: int | None = None,
 ) -> None:
-    """Offer ONE random available girl; refund on failure, timeout or ignore.
+    """Offer the paid request to EVERY available girl; the first Accept wins.
 
-    This is the whole 18+ matching engine: pick a host -> send the Accept/Ignore
-    message inside ``try/except`` -> on any failure credit the guy back and tell
-    him, on success wait the accept window and start the chat.
+    The whole 18+ engine: broadcast -> 10s loop for newcomers -> wait the accept
+    window. On Accept the callback (``_resolve_accept``) starts the chat; on
+    timeout ``_resolve_timeout`` refunds the guy. Either way the guy is never
+    left charged without a partner.
+
+    ``preferred_host_telegram_id`` is kept for the "chat again" button but is
+    not special-cased here: a broadcast already reaches every available girl.
     """
     _active_searches.add(guy_telegram_id)
-    offer_obj = None
-    girl_db_id: int | None = None
     timeout = runtime.get_int("accept_timeout_seconds") or SEARCH_TIMEOUT_SECONDS
+    search_id = secrets.token_hex(6)
+    request: dict = {
+        "guy_telegram_id": guy_telegram_id,
+        "message_ids": {},
+        "declined": set(),
+        "accepted": False,
+        "event": asyncio.Event(),
+        "task": None,
+        "search_id": search_id,
+        "language": language,
+        "payment_id": payment_id,
+        "price": price,
+        "lang": lang,
+    }
+    active_requests[guy_telegram_id] = request
+    loop_task: asyncio.Task | None = None
 
     try:
-        # 1. Pick ONE available girl (language ignored on purpose). Honour an
-        #    explicit "chat again" host when she is still available.
-        async with db.session() as session:
-            girl = None
-            if (
-                preferred_host_telegram_id
-                and preferred_host_telegram_id != guy_telegram_id
-            ):
-                candidate = await matching.get_user(session, preferred_host_telegram_id)
-                if (
-                    candidate is not None
-                    and candidate.role == ROLE_GIRL
-                    and not candidate.is_banned
-                    and candidate.status == STATUS_AVAILABLE
-                ):
-                    girl = candidate
-            if girl is None:
-                girl = await matching.get_random_available_host(
-                    session, {guy_telegram_id}
-                )
-
-        if girl is None:
+        # 1. Initial broadcast to ALL available girls.
+        await _broadcast_to_new_girls(bot, db, request, timeout)
+        if not request["message_ids"]:
             log.info("No girl available for %s (%s)", guy_telegram_id, language)
             await _refund_guy_credits(
                 bot,
@@ -330,105 +550,27 @@ async def _run_single_search(
             )
             return
 
-        # 2. Send the Accept/Ignore offer. Every send failure is caught here and
-        #    refunded immediately — this is the fix for the "stuck" payment.
-        girl_lang = girl.ui_language or "en"
-        offer_obj = offers.create(
-            guy_telegram_id, girl.telegram_id, language, search_id=secrets.token_hex(6)
-        )
-        try:
-            msg = await bot.send_message(
-                girl.telegram_id,
-                t(
-                    girl_lang,
-                    "adult.offer_prompt",
-                    language=language.upper(),
-                    timeout=timeout,
-                ),
-                reply_markup=accept_keyboard(offer_obj.token, girl_lang),
-            )
-        except Exception as e:  # noqa: BLE001 - any failure must refund the guy
-            log.error("Failed to send match to girl %s: %s", girl.telegram_id, e)
-            offers.drop(offer_obj.token)
-            await _refund_guy_credits(
-                bot,
-                db,
-                guy_telegram_id=guy_telegram_id,
-                payment_id=payment_id,
-                amount=price,
-                lang=lang,
-                key="adult.error_refunded",
-            )
-            return
-        offer_obj.message_id = msg.message_id
-
-        # 3. She is now reserved and the guy is told the search has started.
-        async with db.session() as session:
-            girl_row = await session.get(User, girl.id)
-            if girl_row is not None:
-                girl_row.status = STATUS_WAITING_ACCEPT
-                await session.commit()
-        girl_db_id = girl.id
+        # 2. Reassure the guy, then keep looking for girls who come online.
         await notify(bot, guy_telegram_id, t(lang, "adult.searching"))
+        loop_task = spawn(
+            _broadcast_new_girls_loop(bot, db, request),
+            name=f"broadcast-{guy_telegram_id}",
+        )
+        request["task"] = loop_task
 
-        # 4. Wait up to the accept window for her decision.
+        # 3. Wait for the first Accept (fired by the callback) or the timeout.
         try:
-            await asyncio.wait_for(offer_obj.event.wait(), timeout=timeout)
+            await asyncio.wait_for(request["event"].wait(), timeout=timeout)
         except asyncio.TimeoutError:
             pass
 
-        if offer_obj.accepted:
-            # 5a. Accepted — start the paid session.
-            chat = await sessions.start_adult_chat(
-                db, guy_telegram_id, girl.telegram_id, language, payment_id, bot=bot
-            )
-            if chat is None:
-                await _release_girl(db, girl_db_id)
-                await _refund_guy_credits(
-                    bot,
-                    db,
-                    guy_telegram_id=guy_telegram_id,
-                    payment_id=payment_id,
-                    amount=price,
-                    lang=lang,
-                    key="adult.error_refunded",
-                )
-                return
-            minutes = runtime.get_int("session_minutes")
-            await notify(
-                bot, guy_telegram_id, t(lang, "adult.match_found", minutes=minutes)
-            )
-            await notify(
-                bot,
-                girl.telegram_id,
-                t(
-                    girl_lang,
-                    "adult.host_connected",
-                    minutes=minutes,
-                    min_rating=runtime.get_int("min_rating_for_earning"),
-                    percent=runtime.get_int("host_earning_percent"),
-                ),
-            )
-            return
+        if request["accepted"]:
+            return  # the callback already started the chat and cleaned up
 
-        # 5b. Ignored or timed out — release her and refund the guy.
-        log.info(
-            "No accept for %s from %s (%s)", guy_telegram_id, girl.telegram_id, language
-        )
-        await _release_girl(db, girl_db_id)
-        await _refund_guy_credits(
-            bot,
-            db,
-            guy_telegram_id=guy_telegram_id,
-            payment_id=payment_id,
-            amount=price,
-            lang=lang,
-            key="adult.no_accept_refunded",
-        )
+        # 4. Nobody accepted — refund + delete every offer.
+        await _resolve_timeout(bot, db, request)
     except Exception:  # noqa: BLE001 - never leave a payment stuck
-        log.exception("Single search failed for %s", guy_telegram_id)
-        if girl_db_id is not None:
-            await _release_girl(db, girl_db_id)
+        log.exception("Broadcast search failed for %s", guy_telegram_id)
         await _refund_guy_credits(
             bot,
             db,
@@ -439,8 +581,11 @@ async def _run_single_search(
             key="adult.error_refunded",
         )
     finally:
-        if offer_obj is not None:
+        if loop_task is not None and not loop_task.done():
+            loop_task.cancel()
+        for offer_obj in offers.get_by_search(search_id):
             offers.drop(offer_obj.token)
+        active_requests.pop(guy_telegram_id, None)
         _active_searches.discard(guy_telegram_id)
 
 
@@ -488,7 +633,7 @@ async def _charge_credits(
     # garbage-collected or cancelled mid-flight.
     _active_searches.add(user.telegram_id)
     spawn(
-        _run_single_search(
+        _run_broadcast_search(
             bot,
             db,
             guy_telegram_id=user.telegram_id,
@@ -722,7 +867,7 @@ async def on_successful_payment(
     # Lock before spawning so a duplicate update can't start two searches.
     _active_searches.add(user.telegram_id)
     spawn(
-        _run_single_search(
+        _run_broadcast_search(
             message.bot,
             db,
             guy_telegram_id=user.telegram_id,
@@ -789,8 +934,17 @@ async def _handle_tip_payment(
 
 
 # --------------------------------------------------------------- host offers
+async def _clear_offer_markup(callback: CallbackQuery) -> None:
+    """Remove the Accept/Ignore buttons from a tapped offer (best-effort)."""
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:  # message may be too old to edit
+        pass
+
+
 @router.callback_query(F.data.startswith("offer:"))
-async def cb_offer(callback: CallbackQuery, lang: str) -> None:
+async def cb_offer(callback: CallbackQuery, db: Database, lang: str) -> None:
+    """Handle a girl tapping Accept / Ignore on a broadcast offer."""
     parts = (callback.data or "").split(":")
     if len(parts) != 3:
         await callback.answer()
@@ -805,22 +959,38 @@ async def cb_offer(callback: CallbackQuery, lang: str) -> None:
         await callback.answer(t(lang, "adult.offer_not_yours"), show_alert=True)
         return
 
-    accepted = action == "accept"
-    if not offer.decide(accepted):
-        await callback.answer(t(lang, "adult.already_decided"))
+    guy_telegram_id = offer.guy_telegram_id
+    girl_telegram_id = offer.host_telegram_id
+    request = active_requests.get(guy_telegram_id)
+
+    # ── Ignore: drop this girl from the broadcast and remove her message ──
+    if action != "accept":
+        if not offer.decide(False):
+            await callback.answer(t(lang, "adult.already_decided"))
+            return
+        await callback.answer(t(lang, "adult.ignored"))
+        await _clear_offer_markup(callback)
+        if request is not None:
+            request["declined"].add(girl_telegram_id)
+            message_id = request["message_ids"].pop(girl_telegram_id, None)
+            if message_id is not None:
+                await _safe_delete_message(callback.bot, girl_telegram_id, message_id)
         return
 
-    # The waiting search coroutine owns the session/status transition: on Accept
-    # it calls sessions.start_adult_chat (which sets IN_CHAT) and on Ignore it
-    # refunds the guy. Setting IN_CHAT here would strand the girl if the chat
-    # creation then failed.
-    await callback.answer(
-        t(lang, "adult.accepted") if accepted else t(lang, "adult.ignored")
-    )
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:  # message may be too old to edit
-        pass
+    # ── Accept: the FIRST girl wins the session ──────────────────────────
+    if request is None:
+        await callback.answer(t(lang, "adult.offer_expired"), show_alert=True)
+        return
+    if request["accepted"]:
+        await callback.answer(t(lang, "adult.already_accepted"), show_alert=True)
+        return
+    if not offer.decide(True):
+        await callback.answer(t(lang, "adult.already_decided"))
+        return
+    request["accepted"] = True
+    await callback.answer(t(lang, "adult.accepted"))
+    await _clear_offer_markup(callback)
+    await _resolve_accept(callback.bot, db, request, girl_telegram_id)
 
 
 # ------------------------------------------------------------- "chat again"

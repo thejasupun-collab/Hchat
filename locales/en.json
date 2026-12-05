@@ -78,6 +78,7 @@
   "adult.offer_expired": "⌛ This offer expired.",
   "adult.offer_not_yours": "❌ This offer is not yours.",
   "adult.already_decided": "⚠️ Already decided.",
+  "adult.already_accepted": "⌛ Someone else already accepted this request.",
   "adult.accepted": "✅ Accepted",
   "adult.ignored": "❌ Ignored",
   "adult.no_host_accepted": "❌ No host was available. Nothing was charged.",

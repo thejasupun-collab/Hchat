@@ -78,6 +78,7 @@
   "adult.offer_expired": "⌛ Offer එක expired. ඊළඟ එක එනකන් ඉන්න.",
   "adult.offer_not_yours": "❌ මේ offer එක ඔයාට නෙවෙයි.",
   "adult.already_decided": "⚠️ දැනටමත් තීරණය කරලා.",
+  "adult.already_accepted": "⌛ වෙන කෙනෙක් දැනටමත් මේ request එක accept කරලා.",
   "adult.accepted": "✅ Accepted",
   "adult.ignored": "❌ Ignored",
   "adult.no_host_accepted": "❌ දැනට host කෙනෙක් නෑ. පස්සේ උත්සාහ කරන්න.",
