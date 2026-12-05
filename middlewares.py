@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
-from aiogram.types import CallbackQuery, Message, TelegramObject, User
+from aiogram.types import (
+    CallbackQuery,
+    Message,
+    PreCheckoutQuery,
+    TelegramObject,
+    User,
+)
 from sqlalchemy import select
 
 from config import is_admin
 from database import Database
+from keyboards import join_gate_keyboard
 from models import User as UserModel, utcnow
+from services import membership
 from services.i18n import normalize, t
 from services.settings import runtime
 
@@ -96,3 +105,54 @@ async def _reject(event: TelegramObject, text: str, alert: str) -> None:
         await event.answer(text)
     elif isinstance(event, CallbackQuery):
         await event.answer(alert, show_alert=True)
+
+
+class MembershipMiddleware(BaseMiddleware):
+    """Forces every user to join the configured channel before using the bot.
+
+    Admins, payment updates and the “✅ I joined” button itself always pass.
+    If the check cannot be performed (bot not an admin, bad username) the gate
+    fails open and the problem is shown under /admin → 💚 Health.
+    """
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        bot = data.get("bot")
+        user: User | None = data.get("event_from_user") or getattr(
+            event, "from_user", None
+        )
+        if bot is None or user is None or user.is_bot:
+            return await handler(event, data)
+
+        if is_admin(user.id) or not membership.enabled():
+            return await handler(event, data)
+
+        # Never block the gate button or a payment that is already in flight.
+        if isinstance(event, CallbackQuery) and (event.data or "") == "gate:check":
+            return await handler(event, data)
+        if isinstance(event, PreCheckoutQuery):
+            return await handler(event, data)
+        if isinstance(event, Message) and event.successful_payment is not None:
+            return await handler(event, data)
+
+        ok = await membership.is_member(bot, user.id)
+        if ok is False:
+            await _send_join_prompt(event, data.get("lang") or "en")
+            return None
+        return await handler(event, data)
+
+
+async def _send_join_prompt(event: TelegramObject, lang: str) -> None:
+    text = t(lang, "gate.text", channel=membership.channel_ref())
+    markup = join_gate_keyboard(lang, membership.channel_url())
+
+    if isinstance(event, Message):
+        await event.answer(text, reply_markup=markup)
+    elif isinstance(event, CallbackQuery):
+        await event.answer(t(lang, "gate.not_yet"), show_alert=True)
+        with contextlib.suppress(Exception):
+            await event.message.answer(text, reply_markup=markup)

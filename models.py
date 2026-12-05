@@ -5,7 +5,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -61,6 +70,13 @@ class User(Base):
     terms_accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     birth_year: Mapped[Optional[int]] = mapped_column(Integer)
     age_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # Girls must pick a matching language before they can go online.
+    language_set_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # Custom price (in Stars) this girl charges for 18+ chat. 0 = use global default.
+    price_stars: Mapped[int] = mapped_column(Integer, default=0)
+    # Age confirmed during signup for ALL users (not just adult chat).
+    # Tracks when the user next needs an idle-check prompt (girls online mode).
+    idle_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -138,6 +154,21 @@ class HostEarning(Base):
     paid_by: Mapped[Optional[int]] = mapped_column(BigInteger)
 
 
+class Tip(Base):
+    """A tip sent during an active adult chat. 10% platform fee."""
+
+    __tablename__ = "tips"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sender_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    receiver_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    chat_id: Mapped[Optional[int]] = mapped_column(ForeignKey("chats.id"))
+    stars: Mapped[int] = mapped_column(Integer, default=0)
+    fee: Mapped[int] = mapped_column(Integer, default=0)  # 10% platform fee
+    net: Mapped[int] = mapped_column(Integer, default=0)   # 90% to girl
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Report(Base):
     __tablename__ = "reports"
 
@@ -196,6 +227,65 @@ class AdminAction(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
     )
+
+
+class Referral(Base):
+    """One row per invited user — a user can only be invited once."""
+
+    __tablename__ = "referrals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    referrer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    referred_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"), unique=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ReferralReward(Base):
+    """Milestones already paid out — keeps every reward exactly-once."""
+
+    __tablename__ = "referral_rewards"
+    __table_args__ = (
+        UniqueConstraint("referrer_id", "kind", "threshold", name="uq_referral_reward"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    referrer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="count")
+    threshold: Mapped[int] = mapped_column(Integer, default=0)
+    amount: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RedeemCode(Base):
+    """In-bot promo code that grants credits."""
+
+    __tablename__ = "redeem_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    credits: Mapped[int] = mapped_column(Integer, default=0)
+    max_uses: Mapped[int] = mapped_column(Integer, default=1)
+    used_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[Optional[int]] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class RedeemUse(Base):
+    """One row per user per code — the same user can never redeem twice."""
+
+    __tablename__ = "redeem_uses"
+    __table_args__ = (
+        UniqueConstraint("code_id", "user_id", name="uq_redeem_use"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code_id: Mapped[int] = mapped_column(ForeignKey("redeem_codes.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 

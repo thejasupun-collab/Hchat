@@ -23,13 +23,17 @@ from handlers import (
     admin,
     adult_chat,
     chat_control,
+    gate,
+    girl,
     normal_chat,
     rating,
+    redeem,
+    referral,
     relay,
     report,
     start,
 )
-from middlewares import AccessMiddleware, DatabaseMiddleware
+from middlewares import AccessMiddleware, DatabaseMiddleware, MembershipMiddleware
 from services import admin_ops, sessions, tasks
 from services.notify import notify
 from services.settings import runtime
@@ -42,9 +46,13 @@ USER_COMMANDS = [
     BotCommand(command="stop", description="End the current chat"),
     BotCommand(command="next", description="End chat and find a new partner"),
     BotCommand(command="report", description="Report your partner"),
+    BotCommand(command="earn", description="Girls: go online and earn"),
+    BotCommand(command="referral", description="Invite friends and earn credits"),
+    BotCommand(command="redeem", description="Redeem a credit code"),
     BotCommand(command="cancel", description="Cancel searching / current step"),
     BotCommand(command="id", description="Show your Telegram ID"),
     BotCommand(command="ping", description="Check bot latency"),
+    BotCommand(command="tip", description="Send a tip during 18+ chat"),
 ]
 
 ADMIN_COMMANDS = USER_COMMANDS + [
@@ -61,9 +69,13 @@ SI_COMMANDS = [
     BotCommand(command="stop", description="chat එක අවසන් කරන්න"),
     BotCommand(command="next", description="අලුත් partner කෙනෙක් හොයන්න"),
     BotCommand(command="report", description="partner ව report කරන්න"),
+    BotCommand(command="earn", description="ගැහැණු: online වෙලා earn කරන්න"),
+    BotCommand(command="referral", description="යාළුවෝ invite කරලා credits ගන්න"),
+    BotCommand(command="redeem", description="code එකක් redeem කරන්න"),
     BotCommand(command="cancel", description="අත්හරින්න"),
     BotCommand(command="language", description="භාෂාව වෙනස් කරන්න"),
     BotCommand(command="id", description="ඔයාගේ Telegram ID එක"),
+    BotCommand(command="tip", description="💎 Tip එකක් දෙන්න (18+ chat වලදී)"),
 ]
 
 
@@ -134,11 +146,16 @@ async def build_app(*, with_background: bool = True):
     # Outer middlewares run before any router filter.
     dp.update.outer_middleware(DatabaseMiddleware(db))
     dp.update.outer_middleware(AccessMiddleware())
+    dp.update.outer_middleware(MembershipMiddleware())
 
     # Admin router first (filtered to admin ids); catch-all relay last.
     dp.include_routers(
         admin.router,
+        gate.router,
         start.router,
+        girl.router,
+        referral.router,
+        redeem.router,
         chat_control.router,
         normal_chat.router,
         adult_chat.router,

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -42,6 +43,17 @@ class Settings:
     payout_minimum: int = 1000
     broadcast_delay_ms: int = 50
 
+    # ------------------------------------------------------- growth & access
+    host_earning_percent: int = 75
+    referral_reward_every: int = 20
+    referral_reward_credits: int = 2
+    referral_spend_target: int = 5000
+    referral_spend_reward: int = 100
+    auto_credit_on_no_match: int = 1
+    force_join_enabled: int = 1
+    required_channel: str = "@hiddenchatlk"
+    redeem_enabled: int = 1
+
     @property
     def primary_admin_id(self) -> int:
         """Lowest admin id — used as the default owner for reports."""
@@ -58,7 +70,7 @@ def _env_int(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
 
 
-def env_seeds() -> dict[str, int]:
+def env_seeds() -> dict[str, Any]:
     """Seed values for the editable runtime settings (admin panel overrides)."""
     return {
         "adult_price_stars": _seed_int("ADULT_PRICE_STARS", 100),
@@ -69,6 +81,17 @@ def env_seeds() -> dict[str, int]:
         "min_rating_for_earning": _seed_int("MIN_RATING_FOR_EARNING", 3),
         "payout_minimum": _seed_int("PAYOUT_MINIMUM", 1000),
         "broadcast_delay_ms": _seed_int("BROADCAST_DELAY_MS", 50),
+        "host_earning_percent": _seed_int("HOST_EARNING_PERCENT", 75),
+        "referral_reward_every": _seed_int("REFERRAL_REWARD_EVERY", 20),
+        "referral_reward_credits": _seed_int("REFERRAL_REWARD_CREDITS", 2),
+        "referral_spend_target": _seed_int("REFERRAL_SPEND_TARGET", 5000),
+        "referral_spend_reward": _seed_int("REFERRAL_SPEND_REWARD", 100),
+        "auto_credit_on_no_match": _seed_int("AUTO_CREDIT_ON_NO_MATCH", 1),
+        "force_join_enabled": _seed_int("FORCE_JOIN_ENABLED", 1),
+        "required_channel": (
+            os.getenv("REQUIRED_CHANNEL", "").strip() or "@hiddenchatlk"
+        ),
+        "redeem_enabled": _seed_int("REDEEM_ENABLED", 1),
     }
 
 

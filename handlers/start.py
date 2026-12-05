@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime
 from html import escape
 
 from aiogram import F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, User as TgUser
-from sqlalchemy import func, select
 
 from config import is_admin
-from database import Database
 from keyboards import (
+    LANGUAGES,
+    credits_keyboard,
     main_menu,
+    onboarding_language_keyboard,
     role_keyboard,
     terms_keyboard,
     ui_language_keyboard,
@@ -25,13 +27,14 @@ from models import (
     ROLE_UNKNOWN,
     STATUS_AVAILABLE,
     STATUS_OFFLINE,
-    HostEarning,
     User,
     utcnow,
 )
-from services import matching, sessions
+from services import matching, referrals
 from services.i18n import language_name, normalize, t
+from services.notify import notify
 from services.settings import runtime
+from states import Onboarding
 
 log = logging.getLogger(__name__)
 router = Router(name="start")
@@ -79,7 +82,13 @@ async def send_home(message: Message, user: User, lang: str) -> None:
         status = t(lang, "start.status_online") if user.is_online else t(
             lang, "start.status_offline"
         )
-        body = t(lang, "start.welcome_girl", status=status, total=user.total_earnings)
+        body = t(
+            lang,
+            "start.welcome_girl",
+            status=status,
+            total=user.total_earnings,
+            credits=user.credits,
+        )
     else:
         body = t(lang, "start.welcome_guy", credits=user.credits)
 
@@ -96,24 +105,95 @@ async def send_home(message: Message, user: User, lang: str) -> None:
     )
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message, session, state: FSMContext, lang: str) -> None:
-    await state.clear()
-    user = await get_or_create_user(session, message.from_user)
-
+async def send_onboarding(message: Message, user: User, lang: str) -> None:
+    """Terms → role → DOB → language → home. Shared by /start and the channel gate."""
     if user.terms_accepted_at is None:
         await message.answer(t(lang, "start.terms"), reply_markup=terms_keyboard(lang))
         return
-
     if user.role == ROLE_UNKNOWN:
-        await message.answer(t(lang, "start.role_prompt"), reply_markup=role_keyboard(lang))
+        await message.answer(
+            t(lang, "start.role_prompt"), reply_markup=role_keyboard(lang)
+        )
         return
-
+    # Age verified during signup for everyone.
+    if user.age_confirmed_at is None:
+        from keyboards import cancel_keyboard
+        await message.answer(
+            t(lang, "onboard.dob_prompt"), reply_markup=cancel_keyboard(lang)
+        )
+        return
+    # Language selected during signup.
+    if user.language_set_at is None:
+        await message.answer(
+            t(lang, "onboard.lang_prompt"),
+            reply_markup=onboarding_language_keyboard(user.language),
+        )
+        return
     await send_home(message, user, lang)
 
 
+def _parse_dob(text: str) -> date | None:
+    """Parse a DD/MM/YYYY date string."""
+    cleaned = (text or "").strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+        if 1900 <= parsed.year <= date.today().year:
+            return parsed
+    return None
+
+
+def _age(dob: date) -> int:
+    today = date.today()
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+async def _register_referral(
+    bot, session, user: User, payload: str | None
+) -> None:
+    """Handle ``/start ref_<telegram_id>`` deep links."""
+    arg = (payload or "").strip()
+    if not arg.lower().startswith("ref"):
+        return
+    raw = arg[3:].lstrip("_").strip()
+    if not raw.isdigit():
+        return
+
+    referrer, amount = await referrals.register(session, user, int(raw))
+    if referrer is None or not amount:
+        return
+
+    await notify(
+        bot,
+        referrer.telegram_id,
+        t(
+            referrer.ui_language,
+            "referral.reward_count",
+            amount=amount,
+            count=await referrals.referral_count(session, referrer.id),
+        ),
+    )
+
+
+@router.message(CommandStart())
+async def cmd_start(
+    message: Message, command: CommandObject, session, state: FSMContext, lang: str
+) -> None:
+    await state.clear()
+
+    existing = await matching.get_user(session, message.from_user.id)
+    user = existing or await get_or_create_user(session, message.from_user)
+
+    if existing is None and command.args:
+        await _register_referral(message.bot, session, user, command.args)
+
+    await send_onboarding(message, user, lang)
+
+
 @router.callback_query(F.data == "terms:accept")
-async def cb_terms_accept(callback: CallbackQuery, session, lang: str) -> None:
+async def cb_terms_accept(callback: CallbackQuery, session, state: FSMContext, lang: str) -> None:
     user = await get_or_create_user(session, callback.from_user)
     if user.terms_accepted_at is None:
         user.terms_accepted_at = utcnow()
@@ -125,11 +205,15 @@ async def cb_terms_accept(callback: CallbackQuery, session, lang: str) -> None:
             t(lang, "start.role_prompt"), reply_markup=role_keyboard(lang)
         )
     else:
-        await send_home(callback.message, user, lang)
+        from keyboards import cancel_keyboard
+        await state.set_state(Onboarding.waiting_dob)
+        await callback.message.answer(
+            t(lang, "onboard.dob_prompt"), reply_markup=cancel_keyboard(lang)
+        )
 
 
 @router.callback_query(F.data.startswith("role:"))
-async def cb_role(callback: CallbackQuery, session, lang: str) -> None:
+async def cb_role(callback: CallbackQuery, session, state: FSMContext, lang: str) -> None:
     role = (callback.data or "").split(":", 1)[-1]
     if role not in {ROLE_GUY, ROLE_GIRL}:
         await callback.answer("❌")
@@ -144,7 +228,71 @@ async def cb_role(callback: CallbackQuery, session, lang: str) -> None:
 
     await callback.answer(t(lang, "start.role_saved"))
     hint = t(lang, "start.role_girl_hint" if role == ROLE_GIRL else "start.role_guy_hint")
-    await callback.message.answer(hint, reply_markup=main_menu(lang, role))
+    await callback.message.answer(hint)
+
+    from keyboards import cancel_keyboard
+    await state.set_state(Onboarding.waiting_dob)
+    await callback.message.answer(
+        t(lang, "onboard.dob_prompt"), reply_markup=cancel_keyboard(lang)
+    )
+
+
+# --------------------------------------------------------- onboarding: DOB
+@router.message(Onboarding.waiting_dob, F.text)
+async def onboard_handle_dob(
+    message: Message, session, state: FSMContext, lang: str
+) -> None:
+    user = await get_or_create_user(session, message.from_user)
+    dob = _parse_dob(message.text or "")
+    if dob is None:
+        await message.answer(t(lang, "onboard.dob_bad"))
+        return
+
+    age = _age(dob)
+    if age < 18:
+        user.is_banned = True
+        user.ban_reason = "underage (self-declared DOB during signup)"
+        await session.commit()
+        await state.clear()
+        await message.answer(t(lang, "onboard.underage"))
+        from services.notify import notify_admins
+        await notify_admins(
+            message.bot,
+            "🚫 <b>Underage block (signup)</b>\n"
+            f"User: <code>{user.telegram_id}</code>\nDOB: {dob.strftime('%d/%m/%Y')}",
+        )
+        return
+
+    user.birth_year = dob.year
+    user.age_confirmed_at = utcnow()
+    await session.commit()
+    await state.clear()
+
+    await message.answer(t(lang, "onboard.verified", age=age))
+    await message.answer(
+        t(lang, "onboard.lang_prompt"),
+        reply_markup=onboarding_language_keyboard(user.language),
+    )
+
+
+# --------------------------------------------------------- onboarding: Language
+@router.callback_query(F.data.startswith("onboard:lang:"))
+async def onboard_set_language(
+    callback: CallbackQuery, session, lang: str
+) -> None:
+    code = (callback.data or "").split(":")[-1]
+    if code not in LANGUAGES:
+        await callback.answer(t(lang, "adult.bad_request"), show_alert=True)
+        return
+
+    user = await get_or_create_user(session, callback.from_user)
+    user.language = code
+    user.language_set_at = utcnow()
+    await session.commit()
+
+    saved = t(lang, "onboard.lang_saved", name=language_name(code))
+    await callback.answer(saved)
+    await send_home(callback.message, user, lang)
 
 
 # ------------------------------------------------------------------ basic cmds
@@ -237,81 +385,16 @@ async def cb_credits(callback: CallbackQuery, session, lang: str) -> None:
             "credits.text",
             credits=user.credits,
             price=runtime.get_int("adult_price_stars"),
-        )
+        ),
+        reply_markup=credits_keyboard(lang),
     )
 
 
-@router.callback_query(F.data == "me:earnings")
-async def cb_earnings(callback: CallbackQuery, session, lang: str) -> None:
+@router.callback_query(F.data == "menu:home")
+async def cb_menu_home(callback: CallbackQuery, session, lang: str) -> None:
     user = await get_or_create_user(session, callback.from_user)
-    if user.role != ROLE_GIRL:
-        await callback.answer(t(lang, "girl.only_hosts"), show_alert=True)
-        return
-
-    pending = await session.scalar(
-        select(func.coalesce(func.sum(HostEarning.amount), 0)).where(
-            HostEarning.host_id == user.id, HostEarning.status == "pending"
-        )
-    )
-    paid = await session.scalar(
-        select(func.coalesce(func.sum(HostEarning.amount), 0)).where(
-            HostEarning.host_id == user.id, HostEarning.status == "paid"
-        )
-    )
     await callback.answer()
-    await callback.message.answer(
-        t(
-            lang,
-            "earnings.text",
-            pending=int(pending or 0),
-            paid=int(paid or 0),
-            total=user.total_earnings,
-            trust=user.trust_score,
-            minimum=runtime.get_int("payout_minimum"),
-        )
-    )
-
-
-@router.callback_query(F.data == "girl:online")
-async def cb_girl_online(callback: CallbackQuery, session, lang: str) -> None:
-    user = await get_or_create_user(session, callback.from_user)
-    if user.role != ROLE_GIRL:
-        await callback.answer(t(lang, "girl.only_hosts"), show_alert=True)
-        return
-
-    user.is_online = True
-    user.status = STATUS_AVAILABLE
-    await session.commit()
-
-    await callback.answer("🟢")
-    await callback.message.answer(
-        t(lang, "girl.online_saved"), reply_markup=main_menu(lang, user.role)
-    )
-
-
-@router.callback_query(F.data == "girl:offline")
-async def cb_girl_offline(
-    callback: CallbackQuery, session, db: Database, lang: str
-) -> None:
-    user = await get_or_create_user(session, callback.from_user)
-    if user.role != ROLE_GIRL:
-        await callback.answer(t(lang, "girl.only_hosts"), show_alert=True)
-        return
-
-    active = await matching.get_active_chat(session, user.id)
-    user.is_online = False
-    user.status = STATUS_OFFLINE
-    await session.commit()
-
-    if active is not None:
-        chat = await sessions.end_chat(db, active.id, "host_offline")
-        if chat is not None:
-            await sessions.announce_end(callback.bot, db, chat, reason="host_offline")
-
-    await callback.answer("🔴")
-    await callback.message.answer(
-        t(lang, "girl.offline_saved"), reply_markup=main_menu(lang, user.role)
-    )
+    await send_home(callback.message, user, lang)
 
 
 @router.callback_query(F.data == "flow:cancel")

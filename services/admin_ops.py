@@ -17,11 +17,15 @@ from models import (
     PAYMENT_REFUND_PENDING,
     PAYMENT_REFUNDED,
     ROLE_GIRL,
+    STATUS_IN_CHAT,
+    STATUS_WAITING_ACCEPT,
     AdminAction,
     Chat,
     HostEarning,
     MatchQueue,
     Payment,
+    RedeemCode,
+    ReferralReward,
     Report,
     User,
     utcnow,
@@ -182,6 +186,45 @@ async def dashboard(session: AsyncSession) -> dict[str, Any]:
         or 0
     )
 
+    girls_in_chat = int(
+        await session.scalar(
+            select(func.count(User.id)).where(
+                User.role == ROLE_GIRL, User.status == STATUS_IN_CHAT
+            )
+        )
+        or 0
+    )
+    girls_waiting = int(
+        await session.scalar(
+            select(func.count(User.id)).where(
+                User.role == ROLE_GIRL, User.status == STATUS_WAITING_ACCEPT
+            )
+        )
+        or 0
+    )
+    credits_spend_today = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(Payment.stars), 0)).where(
+                Payment.status == PAYMENT_CONSUMED,
+                Payment.created_at >= day,
+                Payment.note == "credits",
+            )
+        )
+        or 0
+    )
+    referral_rewards = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(ReferralReward.amount), 0))
+        )
+        or 0
+    )
+    redeem_credits = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(RedeemCode.credits * RedeemCode.used_count), 0))
+        )
+        or 0
+    )
+
     paid_attempts = revenue_today / 100 if False else None  # placeholder guard
     conversion = 0.0
     if matches_today:
@@ -205,6 +248,12 @@ async def dashboard(session: AsyncSession) -> dict[str, Any]:
         "pending_earnings": pending_earnings,
         "open_reports": open_reports,
         "conversion": conversion,
+        "girls_in_chat": girls_in_chat,
+        "girls_waiting": girls_waiting,
+        "credits_spend_today": credits_spend_today,
+        "stars_spend_today": max(0, revenue_today - credits_spend_today),
+        "referral_rewards": referral_rewards,
+        "redeem_credits": redeem_credits,
     }
 
 
@@ -357,5 +406,7 @@ async def recipients(session: AsyncSession, segment: str = "all") -> list[int]:
         stmt = stmt.where(User.role == ROLE_GIRL)
     elif segment == "guys":
         stmt = stmt.where(User.role == "guy")
+    elif segment == "girls_online":
+        stmt = stmt.where(User.role == ROLE_GIRL, User.is_online.is_(True))
     return list((await session.execute(stmt)).scalars().all())
 

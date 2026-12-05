@@ -6,11 +6,22 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from models import Base
 
 log = logging.getLogger(__name__)
+
+# Columns added after the first release. ``create_all`` never alters existing
+# tables, so these are applied with a tiny idempotent migration at startup.
+EXTRA_COLUMNS: dict[str, dict[str, str]] = {
+    "users": {
+        "language_set_at": "TIMESTAMP",
+        "idle_check_at": "TIMESTAMP",
+        "price_stars": "INTEGER DEFAULT 0",
+    },
+}
 
 
 class Database:
@@ -46,6 +57,7 @@ class Database:
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(self._ensure_columns)
 
         if self._is_sqlite:
             try:
@@ -60,6 +72,23 @@ class Database:
             "Schema ready on %s",
             self._engine.url.render_as_string(hide_password=True),
         )
+
+    @staticmethod
+    def _ensure_columns(sync_conn) -> None:
+        """Add the few columns introduced after the initial schema (idempotent)."""
+        inspector = inspect(sync_conn)
+        tables = set(inspector.get_table_names())
+        for table, columns in EXTRA_COLUMNS.items():
+            if table not in tables:
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for name, ddl in columns.items():
+                if name in existing:
+                    continue
+                sync_conn.exec_driver_sql(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
+                )
+                log.info("Schema migrate: %s.%s added", table, name)
 
     async def dispose(self) -> None:
         await self._engine.dispose()

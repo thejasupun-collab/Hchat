@@ -11,7 +11,7 @@ from aiogram import Bot
 from sqlalchemy import delete, select, update
 
 from database import Database
-from keyboards import rating_keyboard
+from keyboards import idle_check_keyboard, rating_keyboard, stay_online_keyboard
 from models import (
     CHAT_ADULT,
     PAYMENT_CONSUMED,
@@ -51,6 +51,7 @@ async def start_adult_chat(
     host_telegram_id: int,
     language: str,
     payment_id: Optional[int] = None,
+    bot: Optional[Bot] = None,
 ) -> Optional[Chat]:
     minutes = runtime.get_int("session_minutes")
     async with db.session() as session:
@@ -90,6 +91,24 @@ async def start_adult_chat(
             host_telegram_id,
             minutes,
         )
+
+        # Referral spend milestone: only counts money actually consumed.
+        if bot is not None and payment_id is not None:
+            from services import referrals  # local import avoids a cycle
+
+            referrer, reward = await referrals.on_spend(session, guy)
+            if referrer is not None and reward:
+                await notify(
+                    bot,
+                    referrer.telegram_id,
+                    t(
+                        referrer.ui_language,
+                        "referral.reward_spend",
+                        amount=reward,
+                        target=runtime.get_int("referral_spend_target"),
+                    ),
+                )
+
         return chat
 
 
@@ -109,7 +128,11 @@ async def end_chat(db: Database, chat_id: int, reason: str) -> Optional[Chat]:
             if user is None:
                 continue
             if user.role == ROLE_GIRL and user.is_online:
-                user.status = STATUS_AVAILABLE
+                # After any chat ends, online girls go OFFLINE.
+                # They get a "Stay Online" button to re-enter the host pool.
+                user.is_online = False
+                user.status = STATUS_OFFLINE
+                user.idle_check_at = None
             else:
                 user.status = STATUS_OFFLINE
 
@@ -130,6 +153,16 @@ async def announce_end(bot: Bot, db: Database, chat: Chat, *, reason: str) -> No
         await notify(bot, guy.telegram_id, t(guy_lang, key))
     if host is not None:
         await notify(bot, host.telegram_id, t(host_lang, key))
+
+    # After adult chat ends, offer the host the "Stay Online" choice.
+    if chat.chat_type == CHAT_ADULT and host is not None:
+        await notify(
+            bot,
+            host.telegram_id,
+            t(host_lang, "session.chat_ended"),
+            reply_markup=stay_online_keyboard(host_lang),
+        )
+
     if chat.chat_type == CHAT_ADULT and guy is not None:
         await notify(
             bot,
@@ -137,6 +170,10 @@ async def announce_end(bot: Bot, db: Database, chat: Chat, *, reason: str) -> No
             t(guy_lang, "session.rate_prompt"),
             reply_markup=rating_keyboard(chat.id),
         )
+
+
+IDLE_CHECK_MINUTES = 30
+IDLE_TIMEOUT_MINUTES = 5
 
 
 async def sweep_once(bot: Bot, db: Database) -> int:
@@ -158,11 +195,74 @@ async def sweep_once(bot: Bot, db: Database) -> int:
     return len(expired)
 
 
+async def idle_check_once(bot: Bot, db: Database) -> int:
+    """Check online girls who haven't had a chat recently.
+
+    First pass: send "Are you still there?" after 30 min idle.
+    Second pass: auto-offline after 5 more min with no response.
+    """
+    now = utcnow()
+    offline_count = 0
+    check_count = 0
+
+    async with db.session() as session:
+        # Phase 1: Girls who have been idle > 30 min and not yet asked.
+        idle_cutoff = now - timedelta(minutes=IDLE_CHECK_MINUTES)
+        stmt = select(User).where(
+            User.role == ROLE_GIRL,
+            User.is_online.is_(True),
+            User.status == STATUS_AVAILABLE,
+            User.idle_check_at.is_(None),
+            User.last_seen_at <= idle_cutoff,
+        )
+        girls_to_check = list((await session.execute(stmt)).scalars().all())
+
+        for girl in girls_to_check:
+            girl.idle_check_at = now
+            lang = girl.ui_language or "en"
+            await notify(
+                bot,
+                girl.telegram_id,
+                t(lang, "session.idle_check"),
+                reply_markup=idle_check_keyboard(lang),
+            )
+            check_count += 1
+
+        # Phase 2: Girls who were asked > 5 min ago and never responded.
+        timeout_cutoff = now - timedelta(minutes=IDLE_TIMEOUT_MINUTES)
+        stmt2 = select(User).where(
+            User.role == ROLE_GIRL,
+            User.is_online.is_(True),
+            User.idle_check_at.is_not(None),
+            User.idle_check_at <= timeout_cutoff,
+        )
+        girls_to_offline = list((await session.execute(stmt2)).scalars().all())
+
+        for girl in girls_to_offline:
+            girl.is_online = False
+            girl.status = STATUS_OFFLINE
+            girl.idle_check_at = None
+            lang = girl.ui_language or "en"
+            await notify(bot, girl.telegram_id, t(lang, "session.idle_timeout"))
+            offline_count += 1
+
+        await session.commit()
+
+    if check_count or offline_count:
+        log.info(
+            "Idle check: %d asked, %d auto-offline",
+            check_count,
+            offline_count,
+        )
+    return offline_count
+
+
 async def sweeper(bot: Bot, db: Database) -> None:
     log.info("Session sweeper started (every %ss)", SWEEP_INTERVAL_SECONDS)
     while True:
         try:
             await sweep_once(bot, db)
+            await idle_check_once(bot, db)
         except asyncio.CancelledError:
             raise
         except Exception:  # pragma: no cover - defensive

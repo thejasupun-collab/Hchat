@@ -18,8 +18,9 @@ from sqlalchemy import func, select, update
 from config import settings
 from database import Database
 from keyboards import (
+    LANGUAGES,
     admin_money,
-    admin_ops,
+    admin_ops as admin_ops_kb,
     admin_overview,
     admin_panel,
     admin_users,
@@ -35,16 +36,27 @@ from models import (
     Chat,
     HostEarning,
     Payment,
+    Referral,
+    ReferralReward,
     Report,
     User,
     utcnow,
 )
-from services import admin_ops, matching
+from services import admin_ops, matching, membership, redeem, referrals, sessions
 from services import payments as payments_service
 from services.i18n import t
 from services.notify import notify
-from services.settings import ORDER, SPECS, runtime
-from states import BanFlow, Broadcast, DirectMessage, LookupFlow, SettingEdit, UnbanFlow
+from services.settings import GROUPS, ORDER, SPECS, keys_in_group, runtime
+from states import (
+    BanFlow,
+    Broadcast,
+    CreditsFlow,
+    DirectMessage,
+    LookupFlow,
+    RedeemCreate,
+    SettingEdit,
+    UnbanFlow,
+)
 
 log = logging.getLogger(__name__)
 router = Router(name="admin")
@@ -101,7 +113,7 @@ async def cb_adm_users(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "adm:ops")
 async def cb_adm_ops(callback: CallbackQuery) -> None:
     await callback.answer()
-    await _reply(callback, "🛠 <b>Ops</b>", reply_markup=admin_ops())
+    await _reply(callback, "🛠 <b>Ops</b>", reply_markup=admin_ops_kb())
 
 
 @router.message(Command("cancel"))
@@ -120,22 +132,31 @@ async def cb_close(callback: CallbackQuery, state: FSMContext) -> None:
 
 async def _dashboard_text(session) -> str:
     s = await admin_ops.dashboard(session)
+    share = int(s["revenue_today"] * runtime.get_int("host_earning_percent") / 100)
     return (
         "📊 <b>Dashboard</b>\n\n"
         f"👥 Users: <b>{s['total_users']}</b> "
         f"(new 24h: {s['new_users']} · active 24h: {s['active_users']})\n"
-        f"👩 Hosts online: <b>{s['hosts_online']}</b> · 🔎 Queued: <b>{s['queued']}</b>\n"
-        f"💬 Active chats: <b>{s['active_chats']}</b>\n\n"
-        f"💫 Revenue 24h: <b>{s['revenue_today']}</b> ⭐ · 7d: <b>{s['revenue_week']}</b> ⭐\n"
+        f"👩 Girls online: <b>{s['hosts_online']}</b> · "
+        f"💬 in chat: <b>{s['girls_in_chat']}</b> · "
+        f"🔔 waiting: <b>{s['girls_waiting']}</b>\n"
+        f"🔎 Queued: <b>{s['queued']}</b> · 💬 Active chats: <b>{s['active_chats']}</b>\n\n"
+        f"💫 Spend 24h: <b>{s['revenue_today']}</b> "
+        f"(⭐ {s['stars_spend_today']} · 🎟 {s['credits_spend_today']}) · "
+        f"7d: <b>{s['revenue_week']}</b>\n"
+        f"👩 Girl share 24h: <b>{share}</b> 🎟\n"
         f"💸 Refunds 24h: <b>{s['refunds_today']}</b> · "
         f"pending: <b>{s['refund_pending']}</b> · credited: <b>{s['credited_today']}</b>\n"
-        f"💰 Pending earnings: <b>{s['pending_earnings']}</b> 🎟\n\n"
+        f"💰 Pending earnings: <b>{s['pending_earnings']}</b> 🎟\n"
+        f"🎁 Referral rewards: <b>{s['referral_rewards']}</b> 🎟 · "
+        f"🎟 Redeemed: <b>{s['redeem_credits']}</b> 🎟\n\n"
         f"🔥 18+ sessions 24h: <b>{s['adult_today']}</b> / {s['matches_today']} total "
         f"({s['conversion']:.0f}%)\n"
         f"⭐ Avg rating (7d): <b>{s['avg_rating']:.2f}</b>\n"
         f"🚩 Open reports: <b>{s['open_reports']}</b>\n\n"
         f"⚙️ Price: <b>{runtime.get_int('adult_price_stars')}</b> ⭐ · "
-        f"Session: <b>{runtime.get_int('session_minutes')}</b> min\n"
+        f"Session: <b>{runtime.get_int('session_minutes')}</b> min · "
+        f"Girl share: <b>{runtime.get_int('host_earning_percent')}%</b>\n"
         f"🛠 Maintenance: <b>{runtime.display('maintenance_mode')}</b>"
     )
 
@@ -147,11 +168,17 @@ async def cb_stats(callback: CallbackQuery, session) -> None:
 
 
 @router.callback_query(F.data == "admin:health")
-async def cb_health(callback: CallbackQuery, session) -> None:
+async def cb_health(callback: CallbackQuery, session, bot: Bot) -> None:
     info = await admin_ops.health(session, admin_ops.storage_name())
     uptime = info["uptime_s"]
     hours, rest = divmod(uptime, 3600)
     minutes = rest // 60
+    channel_ok = await membership.bot_is_admin(bot)
+    channel_line = (
+        "not checked (gate off)"
+        if not membership.enabled()
+        else ("✅ admin" if channel_ok else "❌ bot is not admin")
+    )
     await callback.answer()
     await _reply(
         callback,
@@ -162,9 +189,26 @@ async def cb_health(callback: CallbackQuery, session) -> None:
         f"⚙️ Background tasks: <b>{info['background_tasks']}</b>\n"
         f"🔔 Pending offers: <b>{info['pending_offers']}</b>\n"
         f"💬 Active chats: <b>{info['active_chats']}</b> · "
-        f"🔎 Queue: <b>{info['queued']}</b>",
+        f"🔎 Queue: <b>{info['queued']}</b>\n"
+        f"📢 Channel {membership.channel_ref()}: <b>{channel_line}</b>",
         reply_markup=admin_overview(),
     )
+
+
+@router.callback_query(F.data == "admin:chancheck")
+async def cb_channel_check(callback: CallbackQuery, bot: Bot) -> None:
+    ok = await membership.bot_is_admin(bot)
+    text = (
+        f"📢 <b>{membership.channel_ref()}</b>\n\n"
+        + (
+            "✅ Bot is an administrator — membership checks work."
+            if ok
+            else "❌ Bot is <b>not</b> an admin (or the channel is wrong). "
+            "The gate fails open until this is fixed."
+        )
+    )
+    await callback.answer("✅" if ok else "❌", show_alert=True)
+    await _reply(callback, text, reply_markup=admin_overview())
 
 
 @router.callback_query(F.data == "admin:activity")
@@ -188,33 +232,62 @@ async def cb_activity(callback: CallbackQuery, session) -> None:
     )
 
 
+TRX_FILTERS: dict[str, str | None] = {
+    "all": None,
+    "consumed": "consumed",
+    "paid": "paid",
+    "credited": "credited",
+    "refunded": "refunded",
+}
+
+
 @router.callback_query(F.data == "admin:transactions")
+@router.callback_query(F.data.startswith("admtrx:"))
 async def cb_transactions(callback: CallbackQuery, session) -> None:
-    rows = await admin_ops.recent_payments(session, limit=12)
+    raw = callback.data or ""
+    key = raw.split(":", 1)[-1] if raw.startswith("admtrx:") else "all"
+    if key not in TRX_FILTERS:
+        key = "all"
+    status = TRX_FILTERS[key]
+
+    stmt = (
+        select(Payment, User.telegram_id, User.username)
+        .join(User, User.id == Payment.user_id)
+        .order_by(Payment.id.desc())
+        .limit(12)
+    )
+    if status:
+        stmt = stmt.where(Payment.status == status)
+    rows = (await session.execute(stmt)).all()
     await callback.answer()
-    if not rows:
-        await _reply(callback, "💳 තවම payment එකක් නෑ.", reply_markup=admin_money())
-        return
 
     builder = InlineKeyboardBuilder()
     lines = []
-    for payment in rows:
+    for payment, telegram_id, username in rows:
+        handle = f" (@{escape(username)})" if username else ""
         lines.append(
             f"• #{payment.id} · {payment.stars}⭐ · <b>{payment.status}</b> · "
-            f"user_id {payment.user_id}"
+            f"<code>{telegram_id}</code>{handle}"
+            + (f" · {escape(payment.note)}" if payment.note else "")
         )
         if payment.status == PAYMENT_REFUND_PENDING:
             builder.button(
                 text=f"💫 Refund #{payment.id}", callback_data=f"admrefund:{payment.id}"
             )
+    for filter_key, label in (
+        ("all", "All"),
+        ("consumed", "Consumed"),
+        ("paid", "Paid"),
+        ("credited", "Credited"),
+        ("refunded", "Refunded"),
+    ):
+        builder.button(text=label, callback_data=f"admtrx:{filter_key}")
     builder.button(text="⬅️ Back", callback_data="adm:money")
     builder.adjust(1)
 
-    await _reply(
-        callback,
-        "💳 <b>Recent transactions</b>\n\n" + "\n".join(lines),
-        reply_markup=builder.as_markup(),
-    )
+    text = "💳 <b>Recent transactions</b>" + (f" · {key}" if key != "all" else "")
+    text += "\n\n" + ("\n".join(lines) if lines else "ℹ️ None found.")
+    await _reply(callback, text, reply_markup=builder.as_markup())
 
 
 # ------------------------------------------------------------------ user lookup
@@ -239,6 +312,7 @@ async def handle_lookup(message: Message, state: FSMContext, session) -> None:
 
     await state.clear()
     user: User = snapshot["user"]
+    ref = await referrals.summary(session, user)
     status = (
         "🚫 banned" if user.is_banned else ("🟢 online" if user.is_online else "⚪️ offline")
     )
@@ -254,6 +328,8 @@ async def handle_lookup(message: Message, state: FSMContext, session) -> None:
         f"⭐ Trust: <b>{user.trust_score}</b>\n"
         f"💬 Chats: <b>{snapshot['chats']}</b> · 🚩 Reports: <b>{snapshot['reports']}</b>\n"
         f"💫 Spent: <b>{snapshot['spent_stars']}</b> ⭐\n"
+        f"🎁 Referrals: <b>{ref['count']}</b> · spend <b>{ref['spend']}</b> · "
+        f"rewards <b>{ref['rewards']}</b>\n"
         f"🎂 Age verified: <b>{'yes' if user.age_confirmed_at else 'no'}</b> "
         f"({user.birth_year or '—'})\n"
         f"📅 Joined: <code>{user.created_at:%Y-%m-%d}</code>"
@@ -262,13 +338,14 @@ async def handle_lookup(message: Message, state: FSMContext, session) -> None:
     builder = InlineKeyboardBuilder()
     builder.button(text="🎟 +100", callback_data=f"admcred:{user.telegram_id}:100")
     builder.button(text="🎟 -100", callback_data=f"admcred:{user.telegram_id}:-100")
+    builder.button(text="🎟 Set credits", callback_data=f"admcredset:{user.telegram_id}")
     builder.button(text="✉️ Message", callback_data=f"admmsg:{user.telegram_id}")
     if user.is_banned:
         builder.button(text="✅ Unban", callback_data=f"admunban:{user.telegram_id}")
     else:
         builder.button(text="🚫 Ban", callback_data=f"admban:{user.telegram_id}")
     builder.button(text="⬅️ Back", callback_data="adm:users")
-    builder.adjust(2, 2, 1)
+    builder.adjust(2, 2, 2, 1)
 
     await message.answer(text, reply_markup=builder.as_markup())
 
@@ -399,15 +476,22 @@ async def handle_dm_send(
 
 
 # --------------------------------------------------------------------- settings
-def _settings_menu():
+def _settings_menu(group: str | None = None):
     builder = InlineKeyboardBuilder()
-    for key in ORDER:
+    if group is None:
+        for key, label in GROUPS.items():
+            builder.button(text=label, callback_data=f"cfg:group:{key}")
+        builder.button(text="🕓 Last changes", callback_data="cfg:audit")
+        builder.button(text="🌱 Reset all to defaults", callback_data="cfg:resetall")
+        builder.adjust(1)
+        return builder.as_markup()
+
+    for key in keys_in_group(group):
         spec = SPECS[key]
         builder.button(
             text=f"{spec.label}: {runtime.display(key)}", callback_data=f"cfg:{key}"
         )
-    builder.button(text="🕓 Last changes", callback_data="cfg:audit")
-    builder.button(text="🌱 Reset all to defaults", callback_data="cfg:resetall")
+    builder.button(text="⬅️ Back", callback_data="admin:settings")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -419,9 +503,20 @@ async def cb_settings(callback: CallbackQuery, state: FSMContext) -> None:
     await _reply(
         callback,
         "⚙️ <b>Settings</b>\n\n"
-        "Value එකක් වෙනස් කරන්න ඒක ඔබන්න. වෙනස්කම් එකපාරම live වෙනවා (restart ඕන නෑ).",
+        "Section එකක් තෝරන්න. වෙනස්කම් එකපාරම live වෙනවා (restart ඕන නෑ).",
         reply_markup=_settings_menu(),
     )
+
+
+@router.callback_query(F.data.startswith("cfg:group:"))
+async def cb_cfg_group(callback: CallbackQuery) -> None:
+    group = (callback.data or "").split(":", 2)[-1]
+    label = GROUPS.get(group)
+    if label is None:
+        await callback.answer("❌ Unknown section", show_alert=True)
+        return
+    await callback.answer()
+    await _reply(callback, f"⚙️ <b>{label}</b>", reply_markup=_settings_menu(group))
 
 
 @router.callback_query(F.data == "cfg:audit")
@@ -456,7 +551,8 @@ async def cb_cfg_default(callback: CallbackQuery, session) -> None:
     key = (callback.data or "").split(":", 1)[1]
     ok, message = await runtime.reset(session, key, callback.from_user.id)
     await callback.answer("↩️ Reset" if ok else "❌ Fail")
-    await _reply(callback, message, reply_markup=_settings_menu())
+    group = SPECS[key].group if key in SPECS else None
+    await _reply(callback, message, reply_markup=_settings_menu(group))
 
 
 @router.callback_query(F.data.startswith("cfg:"))
@@ -476,11 +572,15 @@ async def cb_cfg_item(callback: CallbackQuery, state: FSMContext) -> None:
     builder.button(text="✖️ Cancel", callback_data="admin:settings")
     builder.adjust(2)
 
-    prompt = (
-        "අලුත් අගය ලියන්න: <code>on</code> හෝ <code>off</code>"
-        if spec.kind == "bool"
-        else f"අලුත් අගය ලියන්න ({spec.minimum}–{spec.maximum}):"
-    )
+    if spec.kind == "bool":
+        prompt = "අලුත් අගය ලියන්න: <code>on</code> හෝ <code>off</code>"
+    elif spec.kind == "choice":
+        options = " / ".join(f"<code>{choice}</code>" for choice in spec.choices)
+        prompt = f"අලුත් අගය ලියන්න: {options}"
+    elif spec.kind == "str":
+        prompt = "අලුත් අගය ලියන්න (උදා: <code>@hiddenchatlk</code>):"
+    else:
+        prompt = f"අලුත් අගය ලියන්න ({spec.minimum}–{spec.maximum}):"
     await _reply(
         callback,
         f"{spec.label}\n\n"
@@ -509,7 +609,9 @@ async def handle_setting_value(message: Message, state: FSMContext, session) -> 
         session, message.from_user.id, "setting", key, (message.text or "")[:60]
     )
     await state.clear()
-    await message.answer(result, reply_markup=_settings_menu())
+    await message.answer(
+        result, reply_markup=_settings_menu(SPECS[key].group if key in SPECS else None)
+    )
 
 
 # ---------------------------------------------------------------------- payouts
@@ -822,6 +924,317 @@ async def cb_reports_clear(callback: CallbackQuery, session) -> None:
     await session.commit()
     await callback.answer("✅ Closed")
     await _reply(callback, "✅ හැම open report එකක්ම close කළා.")
+
+
+# ----------------------------------------------------------------------- girls
+@router.callback_query(F.data == "adm:girls")
+async def cb_adm_girls(callback: CallbackQuery, session) -> None:
+    rows = list(
+        (
+            await session.execute(
+                select(User)
+                .where(User.role == ROLE_GIRL)
+                .order_by(User.is_online.desc(), User.id.desc())
+                .limit(15)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await callback.answer()
+
+    builder = InlineKeyboardBuilder()
+    lines = []
+    for user in rows:
+        language = user.language if user.language_set_at else "—"
+        flag = "🟢" if user.is_online else "⚪️"
+        lines.append(
+            f"• {flag} <code>{user.telegram_id}</code> · {user.status} · "
+            f"🌐 {language} · 🎟 {user.total_earnings}"
+        )
+        builder.button(
+            text=f"🔴 {user.telegram_id}",
+            callback_data=f"admgirl:off:{user.telegram_id}",
+        )
+        builder.button(
+            text=f"🌐 {user.telegram_id}",
+            callback_data=f"admgirl:lang:{user.telegram_id}",
+        )
+    builder.button(text="⬅️ Back", callback_data="adm:users")
+    builder.adjust(2)
+
+    text = "👩 <b>Girls</b>\n\n" + ("\n".join(lines) if lines else "ℹ️ No girls yet.")
+    await _reply(callback, text, reply_markup=builder.as_markup())
+
+
+@router.callback_query(F.data.startswith("admgirl:off:"))
+async def cb_admgirl_off(callback: CallbackQuery, session, db: Database) -> None:
+    try:
+        target = int((callback.data or "").split(":")[-1])
+    except ValueError:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+
+    user = await matching.get_user(session, target)
+    if user is None:
+        await callback.answer("❌ Girl not found", show_alert=True)
+        return
+
+    active = await matching.get_active_chat(session, user.id)
+    user.is_online = False
+    user.status = STATUS_OFFLINE
+    await session.commit()
+
+    if active is not None:
+        chat = await sessions.end_chat(db, active.id, "host_offline")
+        if chat is not None:
+            await sessions.announce_end(callback.bot, db, chat, reason="host_offline")
+
+    await admin_ops.log_action(
+        session, callback.from_user.id, "girl_offline", target, "-"
+    )
+    await callback.answer("🔴")
+    await _reply(
+        callback, f"🔴 <code>{target}</code> offline කළා.", reply_markup=admin_users()
+    )
+
+
+@router.callback_query(F.data.startswith("admgirl:lang:"))
+async def cb_admgirl_lang(callback: CallbackQuery) -> None:
+    try:
+        target = int((callback.data or "").split(":")[-1])
+    except ValueError:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+
+    builder = InlineKeyboardBuilder()
+    for code, label in LANGUAGES.items():
+        builder.button(text=label, callback_data=f"admgirl:setlang:{target}:{code}")
+    builder.button(text="⬅️ Back", callback_data="adm:girls")
+    builder.adjust(3, 1)
+
+    await callback.answer()
+    await _reply(
+        callback,
+        f"🌐 <code>{target}</code> — භාෂාව තෝරන්න:",
+        reply_markup=builder.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("admgirl:setlang:"))
+async def cb_admgirl_setlang(callback: CallbackQuery, session, bot: Bot) -> None:
+    try:
+        _, _, raw_target, code = (callback.data or "").split(":")
+        target = int(raw_target)
+    except ValueError:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+    if code not in LANGUAGES:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+
+    user = await matching.get_user(session, target)
+    if user is None:
+        await callback.answer("❌ Girl not found", show_alert=True)
+        return
+
+    user.language = code
+    user.language_set_at = utcnow()
+    await session.commit()
+
+    await admin_ops.log_action(
+        session, callback.from_user.id, "girl_language", target, code
+    )
+    await notify(bot, target, t(user.ui_language, "earn.lang_saved", name=LANGUAGES[code]))
+    await callback.answer("✅")
+    await _reply(
+        callback, f"✅ <code>{target}</code> → {code}", reply_markup=admin_users()
+    )
+
+
+# ------------------------------------------------------------------- referrals
+@router.callback_query(F.data == "adm:referrals")
+async def cb_adm_referrals(callback: CallbackQuery, session) -> None:
+    rows = await referrals.top_referrers(session, limit=10)
+    total = int(await session.scalar(select(func.count(Referral.id))) or 0)
+    rewards = int(
+        await session.scalar(select(func.coalesce(func.sum(ReferralReward.amount), 0)))
+        or 0
+    )
+    await callback.answer()
+
+    lines = [
+        f"• <code>{row['telegram_id']}</code>"
+        + (f" (@{escape(row['username'])})" if row["username"] else "")
+        + f" · <b>{row['count']}</b> referrals"
+        for row in rows
+    ]
+    text = (
+        f"🎁 <b>Referrals</b>\n\n"
+        f"👥 Total: <b>{total}</b> · rewards paid: <b>{rewards}</b> 🎟\n\n"
+        + ("\n".join(lines) if lines else "ℹ️ No referrals yet.")
+    )
+    await _reply(callback, text, reply_markup=admin_users())
+
+
+# ----------------------------------------------------------------- redeem codes
+@router.callback_query(F.data == "adm:redeem")
+async def cb_adm_redeem(callback: CallbackQuery, session) -> None:
+    rows = await redeem.list_codes(session, limit=12)
+    await callback.answer()
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ New code", callback_data="admredeem:new")
+    lines = []
+    for code in rows:
+        flag = "🟢" if code.is_active else "🔴"
+        lines.append(
+            f"• {flag} <code>{code.code}</code> · {code.credits} 🎟 · "
+            f"{code.used_count}/{code.max_uses}"
+        )
+        if code.is_active:
+            builder.button(
+                text=f"🔴 {code.code}", callback_data=f"admredeem:off:{code.id}"
+            )
+    builder.button(text="⬅️ Back", callback_data="adm:money")
+    builder.adjust(1)
+
+    text = "🎟 <b>Redeem codes</b>\n\n" + (
+        "\n".join(lines) if lines else "ℹ️ No codes yet."
+    )
+    await _reply(callback, text, reply_markup=builder.as_markup())
+
+
+@router.callback_query(F.data == "admredeem:new")
+async def cb_admredeem_new(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(RedeemCreate.waiting_spec)
+    await callback.answer()
+    await _reply(
+        callback,
+        "🎟 <b>New redeem code</b>\n\n"
+        "Format: <code>credits uses days</code>\n"
+        "උදා: <code>100 5 7</code> → credits 100, uses 5, දින 7ක් valid "
+        "(0 = no expiry)\n\nඅත්හරින්න /cancel.",
+        reply_markup=cancel_keyboard(),
+    )
+
+
+@router.message(RedeemCreate.waiting_spec, F.text)
+async def handle_redeem_create(message: Message, state: FSMContext, session) -> None:
+    parts = (message.text or "").split()
+    if not parts or not parts[0].isdigit():
+        await message.answer("❌ උදා: <code>100 5 7</code>")
+        return
+
+    credits = int(parts[0])
+    uses = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+    days = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    if credits <= 0:
+        await message.answer("❌ Credits 0ට වැඩි වෙන්න ඕන.")
+        return
+
+    code = await redeem.create(
+        session,
+        credits=credits,
+        max_uses=max(1, uses),
+        days=max(0, days),
+        admin_id=message.from_user.id,
+    )
+    await admin_ops.log_action(
+        session, message.from_user.id, "redeem_create", code.code, f"{credits} 🎟"
+    )
+    await state.clear()
+    await message.answer(
+        f"✅ <code>{code.code}</code>\n🎟 {code.credits} · 👥 {code.max_uses} uses"
+        + (f" · ⏳ {days}d" if days else "")
+    )
+
+
+@router.callback_query(F.data.startswith("admredeem:off:"))
+async def cb_admredeem_off(callback: CallbackQuery, session) -> None:
+    try:
+        code_id = int((callback.data or "").split(":")[-1])
+    except ValueError:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+
+    ok = await redeem.deactivate(session, code_id)
+    await admin_ops.log_action(
+        session, callback.from_user.id, "redeem_off", code_id, "-"
+    )
+    await callback.answer("🔴" if ok else "❌")
+    await _reply(
+        callback,
+        "🔴 Code deactivated." if ok else "❌ Code not found.",
+        reply_markup=admin_money(),
+    )
+
+
+# --------------------------------------------------------------- credit editing
+@router.callback_query(F.data.startswith("admcredset:"))
+async def cb_admcredset(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        target = int((callback.data or "").split(":")[-1])
+    except ValueError:
+        await callback.answer("❌ Invalid", show_alert=True)
+        return
+
+    await state.set_state(CreditsFlow.waiting_amount)
+    await state.update_data(credit_target=target)
+    await callback.answer()
+    await _reply(
+        callback,
+        f"🎟 <code>{target}</code> ගේ balance එක ලියන්න.\n"
+        "Absolute: <code>500</code> · Delta: <code>+100</code> / <code>-50</code>\n"
+        "අත්හරින්න /cancel.",
+        reply_markup=cancel_keyboard(),
+    )
+
+
+@router.message(CreditsFlow.waiting_amount, F.text)
+async def handle_credit_set(
+    message: Message, state: FSMContext, session, bot: Bot
+) -> None:
+    data = await state.get_data()
+    target = data.get("credit_target")
+    raw = (message.text or "").strip()
+    if not target or not raw:
+        await state.clear()
+        await message.answer("⚠️ නැති වුණා — /admin එකෙන් ආයෙ යන්න.")
+        return
+
+    user = await matching.get_user(session, int(target))
+    if user is None:
+        await state.clear()
+        await message.answer("❌ User not found.")
+        return
+
+    try:
+        if raw.startswith(("+", "-")):
+            balance = max(0, user.credits + int(raw))
+        else:
+            balance = max(0, int(raw))
+    except ValueError:
+        await message.answer("❌ අංකයක් ලියන්න (උදා: 500, +100, -50).")
+        return
+
+    user.credits = balance
+    await session.commit()
+    await admin_ops.log_action(
+        session, message.from_user.id, "credits", target, f"set {balance}"
+    )
+    await state.clear()
+    await notify(
+        bot,
+        int(target),
+        t(
+            user.ui_language,
+            "credits.text",
+            credits=balance,
+            price=runtime.get_int("adult_price_stars"),
+        ),
+    )
+    await message.answer(f"✅ <code>{target}</code> → <b>{balance}</b> 🎟")
 
 
 # -------------------------------------------------------------------- broadcast

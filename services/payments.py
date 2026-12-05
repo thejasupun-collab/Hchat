@@ -8,6 +8,7 @@ from typing import Optional
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Database
@@ -32,19 +33,29 @@ PAYLOAD_PREFIX = "adult"
 
 
 # ------------------------------------------------------------------ payloads
-def build_payload(price: int, host_hint: int = 0) -> str:
-    """``adult:<price>:<host_hint>:<nonce>`` — the price is locked inside."""
-    return f"{PAYLOAD_PREFIX}:{price}:{host_hint}:{uuid.uuid4().hex[:10]}"
+def build_payload(price: int, language: str = "en", host_hint: int = 0) -> str:
+    """``adult:<price>:<lang>:<host_hint>:<nonce>`` — price and language locked."""
+    lang = (language or "en").lower()[:8]
+    return f"{PAYLOAD_PREFIX}:{price}:{lang}:{host_hint}:{uuid.uuid4().hex[:10]}"
 
 
-def parse_payload(payload: str) -> Optional[tuple[int, int]]:
+def parse_payload(payload: str) -> Optional[tuple[int, str, int]]:
+    """Return ``(price, language, host_hint)``.
+
+    Also understands the legacy 4-part ``adult:<price>:<host>:<nonce>`` form so
+    invoices created before this change still validate.
+    """
     parts = (payload or "").split(":")
-    if len(parts) != 4 or parts[0] != PAYLOAD_PREFIX:
+    if not parts or parts[0] != PAYLOAD_PREFIX:
         return None
     try:
-        return int(parts[1]), int(parts[2])
+        if len(parts) == 5:
+            return int(parts[1]), (parts[2] or "en"), int(parts[3])
+        if len(parts) == 4:  # legacy: adult:<price>:<host_hint>:<nonce>
+            return int(parts[1]), "en", int(parts[2])
     except ValueError:
         return None
+    return None
 
 
 # ----------------------------------------------------------------- recording
@@ -56,6 +67,7 @@ async def record_payment(
     charge_id: Optional[str],
     stars: int,
     status: str = PAYMENT_PAID,
+    note: Optional[str] = None,
 ) -> Payment:
     payment = Payment(
         user_id=user_db_id,
@@ -63,6 +75,7 @@ async def record_payment(
         charge_id=charge_id,
         stars=stars,
         status=status,
+        note=note,
     )
     session.add(payment)
     await session.commit()
@@ -108,15 +121,31 @@ async def price_in_stars() -> int:
     return runtime.get_int("adult_price_stars")
 
 
+async def has_open_payment(session: AsyncSession, user_db_id: int) -> bool:
+    """True when a paid-but-unsettled payment exists (search still running)."""
+    stmt = (
+        select(Payment.id)
+        .where(Payment.user_id == user_db_id, Payment.status == PAYMENT_PAID)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalars().first() is not None
+
+
 async def settle_unmatched(bot: Bot, db: Database, payment_id: int) -> str:
-    """No host could take the session: refund, else let the user choose.
+    """No girl accepted: give the value back to the user.
+
+    With ``auto_credit_on_no_match`` on (default) the full amount lands in the
+    profile balance (``users.credits``) — Stars payments included — and the
+    payment is marked ``credited``. Turning the setting off restores the old
+    refund-first behaviour.
 
     Returns ``refunded`` / ``refund_pending`` / ``credited`` / ``missing``.
     """
     status = PAYMENT_REFUND_PENDING
     telegram_id: Optional[int] = None
     stars = 0
-    used_credits = False
+    balance = 0
+    credited = False
     lang = "en"
 
     async with db.session() as session:
@@ -129,10 +158,23 @@ async def settle_unmatched(bot: Bot, db: Database, payment_id: int) -> str:
         if user is None:
             return "missing"
 
-        telegram_id, stars, charge_id = user.telegram_id, payment.stars, payment.charge_id
+        telegram_id = user.telegram_id
+        stars = payment.stars
+        charge_id = payment.charge_id
         lang = user.ui_language or "en"
+        auto_credit = runtime.get_bool("auto_credit_on_no_match")
 
-        if charge_id:
+        if auto_credit or not charge_id:
+            # Credits-paid sessions are always returned to the balance; with the
+            # setting on, Stars payments are converted to balance credits too.
+            user.credits += payment.stars
+            balance = user.credits
+            credited = True
+            new_status = PAYMENT_CREDITED if auto_credit else PAYMENT_REFUNDED
+            note = "no match — auto credit" if auto_credit else "credits returned"
+            await set_status(session, payment_id, new_status, note)
+            status = new_status
+        else:
             ok, error = await refund_stars(bot, telegram_id, charge_id)
             if ok:
                 await set_status(session, payment_id, PAYMENT_REFUNDED, "auto refund")
@@ -141,23 +183,18 @@ async def settle_unmatched(bot: Bot, db: Database, payment_id: int) -> str:
                 await set_status(
                     session, payment_id, PAYMENT_REFUND_PENDING, f"refund failed: {error}"
                 )
-        else:
-            # Paid from the in-bot credit balance: always refundable.
-            used_credits = True
-            user.credits += payment.stars
-            await set_status(session, payment_id, PAYMENT_REFUNDED, "credits returned")
-            status = PAYMENT_REFUNDED
 
     if telegram_id is None:
         return status
 
-    if status == PAYMENT_REFUNDED:
-        if used_credits:
-            text = t(lang, "pay.credits_returned", stars=stars)
-        else:
-            text = t(lang, "pay.refunded", stars=stars)
-        await notify(bot, telegram_id, text)
-
+    if credited:
+        await notify(
+            bot,
+            telegram_id,
+            t(lang, "pay.auto_credited", stars=stars, balance=balance),
+        )
+    elif status == PAYMENT_REFUNDED:
+        await notify(bot, telegram_id, t(lang, "pay.refunded", stars=stars))
     else:
         await notify(
             bot,

@@ -35,6 +35,9 @@ jobs:
       - name: Byte-compile everything
         run: python -m compileall -q .
 
+      - name: Python 3.11 grammar (VPS compatibility)
+        run: python scripts/check_py311.py
+
       - name: Locale parity (keys / placeholders / HTML tags)
         run: python scripts/check_locales.py
 

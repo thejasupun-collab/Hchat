@@ -24,21 +24,34 @@ os.environ.setdefault("DATABASE_URL", f"sqlite+aiosqlite:///{DB_FILE}")
 from aiogram import Bot  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.types import CallbackQuery, Chat, Message, User as TgUser  # noqa: E402
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import func, inspect, select  # noqa: E402
 
 from config import env_seeds  # noqa: E402
 from database import Database  # noqa: E402
-from handlers import rating  # noqa: E402
+from handlers import normal_chat, rating, relay  # noqa: E402
 from models import (  # noqa: E402
     CHAT_ADULT,
+    CHAT_NORMAL,
+    PAYMENT_CONSUMED,
+    PAYMENT_CREDITED,
     PAYMENT_PAID,
     PAYMENT_REFUNDED,
     ROLE_GIRL,
     STATUS_AVAILABLE,
     HostEarning,
+    MatchQueue,
+    Payment,
     User,
 )
-from services import admin_ops, matching, payments, sessions  # noqa: E402
+from services import (  # noqa: E402
+    admin_ops,
+    matching,
+    payments,
+    redeem,
+    referrals,
+    sessions,
+    stats,
+)
 from services.i18n import t  # noqa: E402
 from services.settings import runtime  # noqa: E402
 
@@ -49,6 +62,10 @@ BOT: Bot | None = None
 class FakeSession(BaseSession):
     """Pretends to be aiohttp: every API call returns a valid object."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, object]] = []
+
     async def close(self) -> None:
         return None
 
@@ -57,6 +74,7 @@ class FakeSession(BaseSession):
 
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
+        self.calls.append((name, getattr(method, "chat_id", None)))
         if name in {"SendMessage", "EditMessageText", "CopyMessage"}:
             return Message(
                 message_id=1,
@@ -101,6 +119,11 @@ async def run() -> None:
 
     db = Database(f"sqlite+aiosqlite:///{DB_FILE}")
     await db.create_all()
+    async with db._engine.connect() as conn:  # noqa: SLF001 - test introspection
+        columns = await conn.run_sync(
+            lambda sync: [col["name"] for col in inspect(sync).get_columns("users")]
+        )
+    check("language_set_at column migrated", "language_set_at" in columns)
     bot = Bot(token="123456:SMOKE_TEST_TOKEN", session=FakeSession())
     BOT = bot
 
@@ -158,7 +181,9 @@ async def run() -> None:
         ledger = list((await session.execute(select(HostEarning))).scalars().all())
     check(
         "rating created earning",
-        host_row.total_earnings > 0 and len(ledger) == 1,
+        host_row.total_earnings > 0
+        and len(ledger) == 1
+        and ledger[0].amount == int(250 * 75 / 100),
     )
 
     ended = await sessions.end_chat(db, chat.id, "stop")
@@ -179,8 +204,136 @@ async def run() -> None:
     async with db.session() as session:
         guy_row = await matching.get_user(session, 500)
     check(
-        f"credit refund ({result})",
-        result == PAYMENT_REFUNDED and guy_row.credits >= 100,
+        f"no-match auto credit ({result})",
+        result == PAYMENT_CREDITED and guy_row.credits >= 100,
+    )
+
+    # ------------------------------------------------- 75% earning from payment
+    async with db.session() as session:
+        paid = await payments.record_payment(
+            session,
+            user_db_id=guy_id,
+            payload=payments.build_payload(100, "en"),
+            charge_id=None,
+            stars=100,
+            status=PAYMENT_PAID,
+            note="credits",
+        )
+        paid_id = paid.id
+    chat2 = await sessions.start_adult_chat(db, 500, 600, "en", payment_id=paid_id)
+    check("second adult session started", chat2 is not None)
+    async with db.session() as session:
+        await rating.cb_rate(callback(f"rate:{chat2.id}:5", 500), session, db, "en")
+    async with db.session() as session:
+        last = (
+            await session.execute(select(HostEarning).order_by(HostEarning.id.desc()))
+        ).scalars().first()
+    check("girl earns 75% of spend", last is not None and last.amount == 75)
+    await sessions.end_chat(db, chat2.id, "stop")
+
+    # ------------------------------------------------------------ payment payload
+    new_payload = payments.build_payload(100, "si", 600)
+    parsed_new = payments.parse_payload(new_payload)
+    legacy_payload = "adult:100:0:deadbeef"
+    parsed_old = payments.parse_payload(legacy_payload)
+    check(
+        "payload locks language",
+        parsed_new is not None
+        and parsed_new[0] == 100
+        and parsed_new[1] == "si"
+        and parsed_new[2] == 600,
+    )
+    check(
+        "legacy payload still parses",
+        parsed_old is not None and parsed_old[0] == 100 and parsed_old[1] == "en",
+    )
+
+    # ---------------------------------------------------------------- stats view
+    async with db.session() as session:
+        snapshot = await stats.entry_snapshot(session, guy_row)
+    check(
+        "entry stats count girls",
+        snapshot["online"] >= 1 and snapshot["by_language"].get("en", 0) >= 1,
+    )
+
+    # ------------------------------------------------ normal chat (free queue)
+    # Two plain users: role "guy", is_online left at its default (False).
+    # Normal chat must pair them anyway — is_online only tracks 18+ hosts.
+    async with db.session() as session:
+        alice = User(telegram_id=700, full_name="Alice", role="guy")
+        bob = User(telegram_id=701, full_name="Bob", role="guy")
+        session.add_all([alice, bob])
+        await session.commit()
+        alice_id, bob_id = alice.id, bob.id
+
+    async with db.session() as session:
+        alice = await matching.get_user(session, 700)
+        first = await normal_chat.start_normal_search(bot, session, db, alice, "en")
+        again = await normal_chat.start_normal_search(bot, session, db, alice, "en")
+        queued = int(await session.scalar(select(func.count(MatchQueue.id))) or 0)
+    check(
+        "normal: lone waiter queued exactly once",
+        first is False and again is False and queued == 1,
+    )
+
+    async with db.session() as session:
+        bob = await matching.get_user(session, 701)
+        matched = await normal_chat.start_normal_search(bot, session, db, bob, "en")
+        queued = int(await session.scalar(select(func.count(MatchQueue.id))) or 0)
+        active = await matching.get_active_chat(session, bob_id)
+        alice_chat = await matching.get_active_chat(session, alice_id)
+    check(
+        "normal: two users matched",
+        matched is True
+        and queued == 0
+        and active is not None
+        and active.is_active is True
+        and active.chat_type == CHAT_NORMAL
+        and {active.guy_id, active.girl_id} == {alice_id, bob_id},
+    )
+    check(
+        "normal: both users see the same chat",
+        active is not None and alice_chat is not None and alice_chat.id == active.id,
+    )
+
+    # Same thing again, but through the real "Normal Chat" button callback —
+    # this is the exact flow two accounts use on the menu.
+    async with db.session() as session:
+        await normal_chat.cb_normal_chat(
+            callback("chat:normal", 702), session, db, "en"
+        )
+    async with db.session() as session:
+        await normal_chat.cb_normal_chat(
+            callback("chat:normal", 703), session, db, "en"
+        )
+        carol = await matching.get_user(session, 702)
+        dave = await matching.get_user(session, 703)
+        queued = int(await session.scalar(select(func.count(MatchQueue.id))) or 0)
+        button_chat = await matching.get_active_chat(session, carol.id)
+        dave_chat = await matching.get_active_chat(session, dave.id)
+    check(
+        "normal: button tap connects two accounts",
+        queued == 0
+        and button_chat is not None
+        and dave_chat is not None
+        and button_chat.id == dave_chat.id
+        and {button_chat.guy_id, button_chat.girl_id} == {carol.id, dave.id},
+    )
+
+    # ...and the matched pair can actually talk to each other.
+    hello = Message(
+        message_id=10,
+        date=datetime.now(timezone.utc),
+        chat=Chat(id=702, type="private"),
+        from_user=TgUser(id=702, is_bot=False, first_name="Carol"),
+        text="hi there",
+    )
+    hello.as_(bot)
+    async with db.session() as session:
+        await relay.relay_message(hello, session, db, "en")
+    check(
+        "normal: message relayed to partner",
+        ("CopyMessage", 703) in bot.session.calls,
     )
 
     async with db.session() as session:
@@ -190,6 +343,96 @@ async def run() -> None:
     check("dashboard query", snapshot["total_users"] >= 2)
     check("health query", health["db_ok"] is True)
     check("user lookup", found is not None and found["user"].telegram_id == 500)
+
+    # ------------------------------------------------------------------ referrals
+    async with db.session() as session:
+        referrer = User(telegram_id=800, full_name="Ref", role="guy")
+        session.add(referrer)
+        await session.commit()
+        referrer_id = referrer.id
+
+    for index in range(20):
+        async with db.session() as session:
+            invited = User(
+                telegram_id=810 + index, full_name=f"Inv{index}", role="guy"
+            )
+            session.add(invited)
+            await session.commit()
+            await referrals.register(session, invited, 800)
+
+    async with db.session() as session:
+        ref_row = await matching.get_user(session, 800)
+        invited_count = await referrals.referral_count(session, referrer_id)
+        paid_rewards = await referrals.rewards_paid(session, referrer_id)
+    check(
+        "20 referrals -> 2 credits",
+        invited_count == 20 and ref_row.credits == 2 and paid_rewards == 2,
+    )
+
+    async with db.session() as session:
+        extra = User(telegram_id=899, full_name="Inv20", role="guy")
+        session.add(extra)
+        await session.commit()
+        await referrals.register(session, extra, 800)
+        ref_row = await matching.get_user(session, 800)
+    check("21st referral does not pay again", ref_row.credits == 2)
+
+    async with db.session() as session:
+        spender = await matching.get_user(session, 810)
+        for _ in range(50):
+            session.add(
+                Payment(
+                    user_id=spender.id,
+                    payload=payments.build_payload(100, "en"),
+                    charge_id=None,
+                    stars=100,
+                    status=PAYMENT_CONSUMED,
+                )
+            )
+        await session.commit()
+
+    async with db.session() as session:
+        spender = await matching.get_user(session, 810)
+        referrer_row, reward = await referrals.on_spend(session, spender)
+        ref_row = await matching.get_user(session, 800)
+        spend = await referrals.referral_spend(session, referrer_id)
+    check(
+        "5000 referral spend -> 100 credits",
+        referrer_row is not None
+        and reward == 100
+        and spend >= 5000
+        and ref_row.credits == 102,
+    )
+
+    # --------------------------------------------------------------------- redeem
+    async with db.session() as session:
+        code = await redeem.create(
+            session, credits=50, max_uses=2, days=0, admin_id=ADMIN
+        )
+        code_text = code.code
+
+    async with db.session() as session:
+        alice_row = await matching.get_user(session, 700)
+        status_1, credits_1 = await redeem.redeem(session, alice_row, code_text)
+    async with db.session() as session:
+        alice_row = await matching.get_user(session, 700)
+        status_2, _ = await redeem.redeem(session, alice_row, code_text)
+    async with db.session() as session:
+        bob_row = await matching.get_user(session, 701)
+        status_3, _ = await redeem.redeem(session, bob_row, code_text)
+    async with db.session() as session:
+        carol_row = await matching.get_user(session, 702)
+        status_4, _ = await redeem.redeem(session, carol_row, code_text)
+        missing_status, _ = await redeem.redeem(session, carol_row, "HC-NOPE-NOPE")
+    check(
+        "redeem code flow",
+        status_1 == redeem.STATUS_OK
+        and credits_1 == 50
+        and status_2 == redeem.STATUS_USED
+        and status_3 == redeem.STATUS_OK
+        and status_4 == redeem.STATUS_EXHAUSTED
+        and missing_status == redeem.STATUS_NOT_FOUND,
+    )
 
     await bot.session.close()
     await db.dispose()

@@ -7,6 +7,7 @@ row and refreshes the cache, so no restart is needed.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,60 +22,119 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class SettingSpec:
     key: str
-    kind: str  # "int" | "bool" | "choice"
+    kind: str  # "int" | "bool" | "choice" | "str"
     default: Any
     minimum: int = 0
     maximum: int = 0
     label: str = ""
     hint: str = ""
     choices: tuple[str, ...] = ()
+    group: str = "chat"
+
+
+GROUPS: dict[str, str] = {
+    "chat": "🔥 Chat & sessions",
+    "money": "💰 Money & earnings",
+    "referral": "🎁 Referrals",
+    "access": "🔐 Access & language",
+    "ops": "🛠 Ops",
+}
+
+_CHANNEL_RE = re.compile(
+    r"^(@[A-Za-z][A-Za-z0-9_]{3,31}"
+    r"|https://t\.me/[A-Za-z][A-Za-z0-9_]{3,31}"
+    r"|-?\d{5,20})$"
+)
 
 
 SPECS: dict[str, SettingSpec] = {
     "adult_price_stars": SettingSpec(
         "adult_price_stars", "int", 100, 1, 10000, "🔥 18+ price (Stars)",
-        "අලුත් invoice වලට විතරයි බලපාන්නේ",
+        "අලුත් invoice වලට විතරයි බලපාන්නේ", group="chat",
     ),
     "session_minutes": SettingSpec(
         "session_minutes", "int", 30, 5, 240, "⏱ Session length (min)",
-        "අලුත් session වලට විතරයි",
+        "අලුත් session වලට විතරයි", group="chat",
     ),
     "accept_timeout_seconds": SettingSpec(
         "accept_timeout_seconds", "int", 60, 15, 600, "🔔 Accept timeout (sec)",
-        "Host එකෙක් accept නොකළොත් ඊළඟ අයට යනවා",
+        "Girl කෙනෙක් accept නොකළොත් ඊළඟ අයට යනවා", group="chat",
     ),
     "no_match_refund_seconds": SettingSpec(
-        "no_match_refund_seconds", "int", 90, 30, 600, "💫 Refund delay (sec)",
-        "Match නොවුණොත් refund trigger වෙන කාලය",
-    ),
-    "earning_per_chat": SettingSpec(
-        "earning_per_chat", "int", 150, 0, 10000, "💰 Earning per chat",
-        "Rating pass වුණාම host ට එකතු වෙන ගණන",
-    ),
-    "min_rating_for_earning": SettingSpec(
-        "min_rating_for_earning", "int", 3, 1, 5, "⭐ Min rating for earning",
-        "මේ rating එකට අඩු නම් earning නෑ",
-    ),
-    "payout_minimum": SettingSpec(
-        "payout_minimum", "int", 1000, 0, 100000, "🏦 Payout minimum",
-        "Payout list එකට එන අවම ගණන",
-    ),
-    "broadcast_delay_ms": SettingSpec(
-        "broadcast_delay_ms", "int", 50, 20, 1000, "📢 Broadcast delay (ms)",
-        "Flood limit එකට හසු නොවෙන්න",
+        "no_match_refund_seconds", "int", 90, 30, 600, "🔎 Max search window (sec)",
+        "මේ කාලය ඇතුළත කෙනෙක් accept නොකළොත් credits ආපහු එකතු වෙනවා",
+        group="chat",
     ),
     "normal_chat_enabled": SettingSpec(
-        "normal_chat_enabled", "bool", True, label="💬 Normal chat", hint="on / off",
+        "normal_chat_enabled", "bool", True, label="💬 Normal chat",
+        hint="on / off", group="chat",
     ),
     "maintenance_mode": SettingSpec(
         "maintenance_mode", "bool", False, label="🛠 Maintenance mode",
-        hint="on කළොත් admin ට විතරයි",
+        hint="on කළොත් admin ට විතරයි", group="chat",
+    ),
+    "payout_minimum": SettingSpec(
+        "payout_minimum", "int", 1000, 0, 100000, "🏦 Payout minimum",
+        "Payout list එකට එන අවම ගණන", group="money",
+    ),
+    "host_earning_percent": SettingSpec(
+        "host_earning_percent", "int", 75, 1, 100, "👩 Girl share (%)",
+        "User ගෙවන ගණනෙන් girl ට ලැබෙන ප්‍රතිශතය (75 = 75%)", group="money",
+    ),
+    "earning_per_chat": SettingSpec(
+        "earning_per_chat", "int", 150, 0, 10000, "💰 Fallback earning per chat",
+        "Payment record එකක් නැති පැරණි chat වලට විතරයි", group="money",
+    ),
+    "min_rating_for_earning": SettingSpec(
+        "min_rating_for_earning", "int", 3, 1, 5, "⭐ Min rating for earning",
+        "මේ rating එකට අඩු නම් earning නෑ", group="money",
+    ),
+    "auto_credit_on_no_match": SettingSpec(
+        "auto_credit_on_no_match", "bool", True, label="💫 Auto credit on no match",
+        hint="on = කෙනෙක් accept නොකළොත් credits ආපහු balance එකට", group="money",
+    ),
+    "redeem_enabled": SettingSpec(
+        "redeem_enabled", "bool", True, label="🎟 Redeem codes",
+        hint="on / off", group="money",
+    ),
+    "referral_reward_every": SettingSpec(
+        "referral_reward_every", "int", 20, 1, 1000, "🎁 Referrals per reward",
+        "Referral කීයකට වරක් credits දෙනවද", group="referral",
+    ),
+    "referral_reward_credits": SettingSpec(
+        "referral_reward_credits", "int", 2, 0, 1000, "🎁 Credits per milestone",
+        "Milestone එකකට ලැබෙන credits", group="referral",
+    ),
+    "referral_spend_target": SettingSpec(
+        "referral_spend_target", "int", 5000, 0, 1000000, "🎁 Referral spend target",
+        "Referral ලා මුළුමනින් spend කළ යුතු ගණන", group="referral",
+    ),
+    "referral_spend_reward": SettingSpec(
+        "referral_spend_reward", "int", 100, 0, 10000, "🎁 Spend reward credits",
+        "Target එකට පස්සේ ලැබෙන credits", group="referral",
+    ),
+    "force_join_enabled": SettingSpec(
+        "force_join_enabled", "bool", True, label="📢 Force channel join",
+        hint="on = bot පාවිච්චි කරන්න කලින් channel join වෙන්න ඕන", group="access",
+    ),
+    "required_channel": SettingSpec(
+        "required_channel", "str", "@hiddenchatlk", label="📢 Required channel",
+        hint="@username — bot එක එහි admin විය යුතුයි", group="access",
     ),
     "default_ui_language": SettingSpec(
         "default_ui_language", "choice", "en", label="🌐 Default language",
-        hint="අලුත් users ලාට (en / si)", choices=("en", "si"),
+        hint="අලුත් users ලාට (en / si)", choices=("en", "si"), group="access",
+    ),
+    "broadcast_delay_ms": SettingSpec(
+        "broadcast_delay_ms", "int", 50, 20, 1000, "📢 Broadcast delay (ms)",
+        "Flood limit එකට හසු නොවෙන්න", group="ops",
     ),
 }
+
+
+def keys_in_group(group: str) -> tuple[str, ...]:
+    """Setting keys of one panel section, in declaration order."""
+    return tuple(key for key in ORDER if SPECS[key].group == group)
 
 ORDER: tuple[str, ...] = tuple(SPECS)
 
@@ -89,6 +149,9 @@ def _parse(spec: SettingSpec, raw: str) -> Any | None:
         return None
     if spec.kind == "choice":
         return text if text in spec.choices else None
+    if spec.kind == "str":
+        value = (raw or "").strip()
+        return value if _CHANNEL_RE.match(value) else None
     try:
         value = int(text)
     except ValueError:
@@ -104,6 +167,8 @@ def invalid_message(spec: SettingSpec) -> str:
     if spec.kind == "choice":
         options = " / ".join(f"<code>{choice}</code>" for choice in spec.choices)
         return f"❌ මේවායින් එකක් ලියන්න: {options}"
+    if spec.kind == "str":
+        return "❌ <code>@channelusername</code> එකක් ලියන්න."
     return f"❌ {spec.minimum} ත් {spec.maximum} ත් අතර පූර්ණ සංඛ්‍යාවක් ලියන්න."
 
 
@@ -139,7 +204,7 @@ class SettingsRuntime:
                 self._values[spec.key] = parsed
         log.info("Runtime settings loaded: %s", self._values)
 
-    async def seed(self, session: AsyncSession, seeds: dict[str, int]) -> None:
+    async def seed(self, session: AsyncSession, seeds: dict[str, Any]) -> None:
         existing = set((await session.execute(select(BotSetting.key))).scalars().all())
         added = 0
         for key, value in seeds.items():

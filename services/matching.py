@@ -56,41 +56,87 @@ async def dequeue(session: AsyncSession, user_db_id: int) -> None:
     await session.commit()
 
 
+async def is_queued(session: AsyncSession, user_db_id: int) -> bool:
+    """True when the user already has a ``MatchQueue`` row."""
+    stmt = select(MatchQueue.id).where(MatchQueue.user_id == user_db_id).limit(1)
+    return (await session.execute(stmt)).scalars().first() is not None
+
+
 async def find_normal_partner(session: AsyncSession, user: User) -> Optional[Chat]:
-    """Match against the oldest waiter in the normal queue, if any."""
+    """Pair ``user`` with the oldest waiter in the normal queue, if any.
+
+    Normal chat is free and role-agnostic: every queued user is a valid
+    partner except those who are online (is_online=True) girls, who are
+    reserved for the 18+ host pool (see :func:`claim_next_host`).
+    """
     stmt = (
-        select(MatchQueue)
+        select(MatchQueue.user_id)
         .where(MatchQueue.chat_type == CHAT_NORMAL, MatchQueue.user_id != user.id)
         .order_by(MatchQueue.created_at.asc())
-        .limit(1)
+        .limit(10)
     )
-    entry = (await session.execute(stmt)).scalars().first()
-    if entry is None:
-        return None
+    candidates = list((await session.execute(stmt)).scalars().all())
 
-    partner = await session.get(User, entry.user_id)
-    if partner is None or partner.is_banned or partner.is_online is False:
-        await dequeue(session, entry.user_id)
-        return None
+    for candidate_id in candidates:
+        partner = await session.get(User, candidate_id)
+        if (
+            partner is None
+            or partner.is_banned
+            or partner.is_online  # Online girls are only for 18+ adult chat
+            or await get_active_chat(session, partner.id) is not None
+        ):
+            # Stale row: drop it and try the next waiter.
+            await dequeue(session, candidate_id)
+            continue
 
-    chat = Chat(
-        guy_id=user.id,
-        girl_id=partner.id,
-        chat_type=CHAT_NORMAL,
-        language=user.language or "en",
-    )
-    session.add(chat)
-    await session.execute(
-        delete(MatchQueue).where(MatchQueue.user_id.in_([user.id, partner.id]))
-    )
-    user.status = STATUS_IN_CHAT
-    partner.status = STATUS_IN_CHAT
-    user.chats_count += 1
-    partner.chats_count += 1
-    await session.commit()
-    await session.refresh(chat)
-    log.info("Normal chat #%s: %s <-> %s", chat.id, user.telegram_id, partner.telegram_id)
-    return chat
+        # Close the read snapshot so the claim below sees a fresh queue state
+        # (avoids SQLite "database is locked" when both sides tap at once).
+        await session.commit()
+
+        # Atomic claim: only one searcher can delete *both* rows, so a
+        # simultaneous tap can never create two chats for the same pair.
+        result = await session.execute(
+            delete(MatchQueue).where(
+                MatchQueue.chat_type == CHAT_NORMAL,
+                MatchQueue.user_id.in_([user.id, partner.id]),
+            )
+        )
+        if (result.rowcount or 0) != 2:  # type: ignore[attr-defined]
+            # Someone else claimed a slot first: keep waiting unless we were
+            # pulled into a chat by the other side of the race.
+            if not await is_queued(session, user.id) and (
+                await get_active_chat(session, user.id) is None
+            ):
+                session.add(
+                    MatchQueue(
+                        user_id=user.id,
+                        chat_type=CHAT_NORMAL,
+                        language=user.language or "en",
+                    )
+                )
+            await session.commit()
+            return None
+
+        chat = Chat(
+            guy_id=user.id,
+            girl_id=partner.id,
+            chat_type=CHAT_NORMAL,
+            language=user.language or "en",
+            is_active=True,
+        )
+        session.add(chat)
+        user.status = STATUS_IN_CHAT
+        partner.status = STATUS_IN_CHAT
+        user.chats_count += 1
+        partner.chats_count += 1
+        await session.commit()
+        await session.refresh(chat)
+        log.info(
+            "Normal chat #%s: %s <-> %s", chat.id, user.telegram_id, partner.telegram_id
+        )
+        return chat
+
+    return None
 
 
 async def claim_next_host(
@@ -140,3 +186,21 @@ async def online_host_count(session: AsyncSession, language: str) -> int:
         User.language == language,
     )
     return int((await session.execute(stmt)).scalar() or 0)
+
+
+async def get_all_available_hosts(
+    session: AsyncSession, language: str, exclude_telegram_ids: set[int]
+) -> list[User]:
+    """Return ALL available hosts for the given language (not just one)."""
+    stmt = select(User).where(
+        User.role == ROLE_GIRL,
+        User.is_online.is_(True),
+        User.status == STATUS_AVAILABLE,
+        User.is_banned.is_(False),
+        User.language == language,
+    )
+    if exclude_telegram_ids:
+        stmt = stmt.where(User.telegram_id.notin_(exclude_telegram_ids))
+    stmt = stmt.order_by(func.random())
+
+    return list((await session.execute(stmt)).scalars().all())

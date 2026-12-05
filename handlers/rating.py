@@ -6,10 +6,19 @@ import logging
 
 from aiogram import F, Router
 from aiogram.types import CallbackQuery
+from sqlalchemy import func, select
 
 from database import Database
 from keyboards import chat_again_keyboard
-from models import CHAT_ADULT, Chat, HostEarning, User, utcnow
+from models import (
+    CHAT_ADULT,
+    PAYMENT_CONSUMED,
+    Chat,
+    HostEarning,
+    Payment,
+    User,
+    utcnow,
+)
 from services.i18n import t
 from services.notify import notify
 from services.settings import runtime
@@ -54,9 +63,21 @@ async def cb_rate(callback: CallbackQuery, session, db: Database, lang: str) -> 
     earning = 0
     if host is not None:
         minimum = runtime.get_int("min_rating_for_earning")
-        amount = runtime.get_int("earning_per_chat")
+        percent = runtime.get_int("host_earning_percent")
         if stars >= minimum:
-            earning = amount
+            # Girls get a share of what the user actually paid for this chat
+            # (75% by default), not a fixed amount.
+            spent = int(
+                await session.scalar(
+                    select(func.coalesce(func.sum(Payment.stars), 0)).where(
+                        Payment.chat_id == chat.id,
+                        Payment.status == PAYMENT_CONSUMED,
+                    )
+                )
+                or 0
+            )
+            base = spent or runtime.get_int("adult_price_stars")
+            earning = max(1, int(base * percent / 100)) if base > 0 else 0
             host.total_earnings += earning
             host.trust_score += 1
             session.add(

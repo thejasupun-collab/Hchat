@@ -3,24 +3,39 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import date, datetime
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
+from sqlalchemy import select
 
 from database import Database
-from keyboards import LANGUAGES, cancel_keyboard, language_keyboard
+from keyboards import (
+    LANGUAGES,
+    adult_entry_keyboard,
+    adult_pay_keyboard,
+    cancel_keyboard,
+    language_keyboard,
+    tip_amount_keyboard,
+    tip_keyboard,
+)
 from models import (
+    CHAT_ADULT,
+    PAYMENT_CREDITED,
     PAYMENT_PAID,
     ROLE_GIRL,
     STATUS_AVAILABLE,
     STATUS_IN_CHAT,
+    Payment,
+    Tip,
     User,
     utcnow,
 )
-from services import adult_flow, matching, payments
+from services import adult_flow, matching, payments, stats
 from services.i18n import t
+from services.notify import notify
 from services.notify import notify_admins
 from services.offers import offers
 from services.settings import runtime
@@ -48,7 +63,9 @@ def _age(dob: date) -> int:
     return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
 
 
-async def _ask_language(message: Message, state: FSMContext, lang: str) -> None:
+async def _ask_language(
+    message: Message, state: FSMContext, snapshot: dict, lang: str
+) -> None:
     await state.set_state(AdultFlow.waiting_language)
     await message.answer(
         t(
@@ -56,8 +73,10 @@ async def _ask_language(message: Message, state: FSMContext, lang: str) -> None:
             "adult.language_prompt",
             price=runtime.get_int("adult_price_stars"),
             minutes=runtime.get_int("session_minutes"),
+            online=snapshot.get("online", 0),
+            in_chat=snapshot.get("in_chat", 0),
         ),
-        reply_markup=language_keyboard(),
+        reply_markup=language_keyboard(snapshot.get("by_language")),
     )
 
 
@@ -69,10 +88,33 @@ async def cb_adult_chat(
 
     user = await get_or_create_user(session, callback.from_user)
 
-    if user.role == ROLE_GIRL:
-        await callback.answer(t(lang, "adult.only_hosts_section"), show_alert=True)
+    if await matching.get_active_chat(session, user.id) is not None:
+        await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
         return
 
+    await callback.answer()
+    snapshot = await stats.entry_snapshot(session, user)
+    await callback.message.answer(
+        t(
+            lang,
+            "adult.entry",
+            online=snapshot["online"],
+            in_chat=snapshot["in_chat"],
+            credits=snapshot["credits"],
+            price=runtime.get_int("adult_price_stars"),
+            minutes=runtime.get_int("session_minutes"),
+        ),
+        reply_markup=adult_entry_keyboard(lang),
+    )
+
+
+@router.callback_query(F.data == "adult:continue")
+async def cb_adult_continue(
+    callback: CallbackQuery, session, state: FSMContext, lang: str
+) -> None:
+    from handlers.start import get_or_create_user
+
+    user = await get_or_create_user(session, callback.from_user)
     if await matching.get_active_chat(session, user.id) is not None:
         await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
         return
@@ -86,7 +128,8 @@ async def cb_adult_chat(
         )
         return
 
-    await _ask_language(callback.message, state, lang)
+    snapshot = await stats.entry_snapshot(session, user)
+    await _ask_language(callback.message, state, snapshot, lang)
 
 
 @router.message(AgeGate.waiting_dob, F.text)
@@ -120,10 +163,11 @@ async def handle_dob(message: Message, session, state: FSMContext, lang: str) ->
 
     await state.clear()
     await message.answer(t(lang, "adult.verified", age=age))
-    await _ask_language(message, state, lang)
+    snapshot = await stats.entry_snapshot(session, user)
+    await _ask_language(message, state, snapshot, lang)
 
 
-async def _charge_or_invoice(
+async def _charge_credits(
     bot: Bot,
     message: Message,
     session,
@@ -133,35 +177,55 @@ async def _charge_or_invoice(
     language: str,
     lang: str,
     preferred_host: int = 0,
-) -> None:
-    """Pay from credits when possible, otherwise send a Stars invoice."""
-    if user.credits >= price:
-        user.credits -= price
-        await session.commit()
-        payment = await payments.record_payment(
-            session,
-            user_db_id=user.id,
-            payload=payments.build_payload(price, preferred_host),
-            charge_id=None,
-            stars=price,
-            status=PAYMENT_PAID,
-        )
+) -> bool:
+    """Deduct credits and start searching. Never called without a tap."""
+    if user.credits < price:
         await message.answer(
-            t(lang, "adult.paid_credits", price=price, language=language.upper())
+            t(lang, "adult.not_enough_credits", price=price, credits=user.credits)
         )
-        spawn(
-            adult_flow.run_host_search(
-                bot,
-                db,
-                guy_telegram_id=user.telegram_id,
-                language=language,
-                payment_id=payment.id,
-                preferred_host_telegram_id=preferred_host or None,
-            ),
-            name=f"search-{user.telegram_id}",
-        )
-        return
+        return False
 
+    user.credits -= price
+    await session.commit()
+    payment = await payments.record_payment(
+        session,
+        user_db_id=user.id,
+        payload=payments.build_payload(price, language, preferred_host),
+        charge_id=None,
+        stars=price,
+        status=PAYMENT_PAID,
+        note="credits",
+    )
+    await message.answer(
+        t(
+            lang,
+            "adult.paid_credits",
+            price=price,
+            language=language.upper(),
+            credits=user.credits,
+        )
+    )
+    spawn(
+        adult_flow.run_host_search(
+            bot,
+            db,
+            guy_telegram_id=user.telegram_id,
+            language=language,
+            payment_id=payment.id,
+            preferred_host_telegram_id=preferred_host or None,
+        ),
+        name=f"search-{user.telegram_id}",
+    )
+    return True
+
+
+async def _send_invoice(
+    message: Message,
+    price: int,
+    language: str,
+    lang: str,
+    preferred_host: int = 0,
+) -> None:
     await message.answer_invoice(
         title=t(lang, "adult.invoice_title"),
         description=t(
@@ -170,7 +234,7 @@ async def _charge_or_invoice(
             minutes=runtime.get_int("session_minutes"),
             language=language.upper(),
         ),
-        payload=payments.build_payload(price, preferred_host),
+        payload=payments.build_payload(price, language, preferred_host),
         provider_token="",
         currency="XTR",
         prices=[LabeledPrice(label=t(lang, "adult.invoice_title"), amount=price)],
@@ -191,19 +255,98 @@ async def cb_language(
     user = await get_or_create_user(session, callback.from_user)
     user.language = code
     await session.commit()
-    await state.clear()
 
+    snapshot = await stats.entry_snapshot(session, user)
+    online = snapshot["by_language"].get(code, 0)
     price = runtime.get_int("adult_price_stars")
-    if await matching.online_host_count(session, code) == 0:
+
+    if online == 0:
         await callback.answer()
         await callback.message.answer(
-            t(lang, "adult.no_hosts", language=LANGUAGES[code])
+            t(lang, "adult.no_hosts", language=LANGUAGES[code], online=0)
         )
         return
 
+    # Remember the choice so the payment buttons below use the same language.
+    await state.update_data(adult_language=code, adult_host=0)
     await callback.answer()
-    await _charge_or_invoice(
-        callback.bot, callback.message, session, db, user, price, code, lang
+    await callback.message.answer(
+        t(
+            lang,
+            "adult.confirm",
+            language=LANGUAGES[code],
+            price=price,
+            credits=user.credits,
+            minutes=runtime.get_int("session_minutes"),
+            online=online,
+        ),
+        reply_markup=adult_pay_keyboard(lang, price, user.credits >= price),
+    )
+
+
+async def _pay_context(state: FSMContext, user: User) -> tuple[str, int]:
+    data = await state.get_data()
+    language = str(data.get("adult_language") or user.language or "en")
+    try:
+        host = int(data.get("adult_host") or 0)
+    except (TypeError, ValueError):
+        host = 0
+    return language, host
+
+
+@router.callback_query(F.data == "adult:pay:credits")
+async def cb_pay_credits(
+    callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
+) -> None:
+    from handlers.start import get_or_create_user
+
+    user = await get_or_create_user(session, callback.from_user)
+    if await matching.get_active_chat(session, user.id) is not None:
+        await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
+        return
+    if await payments.has_open_payment(session, user.id):
+        await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
+        return
+
+    language, host = await _pay_context(state, user)
+    await state.clear()
+    await callback.answer()
+    await _charge_credits(
+        callback.bot,
+        callback.message,
+        session,
+        db,
+        user,
+        runtime.get_int("adult_price_stars"),
+        language,
+        lang,
+        preferred_host=host,
+    )
+
+
+@router.callback_query(F.data == "adult:pay:stars")
+async def cb_pay_stars(
+    callback: CallbackQuery, session, state: FSMContext, lang: str
+) -> None:
+    from handlers.start import get_or_create_user
+
+    user = await get_or_create_user(session, callback.from_user)
+    if await matching.get_active_chat(session, user.id) is not None:
+        await callback.answer(t(lang, "adult.already_in_chat"), show_alert=True)
+        return
+    if await payments.has_open_payment(session, user.id):
+        await callback.answer(t(lang, "adult.already_searching"), show_alert=True)
+        return
+
+    language, host = await _pay_context(state, user)
+    await state.clear()
+    await callback.answer()
+    await _send_invoice(
+        callback.message,
+        runtime.get_int("adult_price_stars"),
+        language,
+        lang,
+        preferred_host=host,
     )
 
 
@@ -226,9 +369,46 @@ async def on_successful_payment(
     if info is None:
         return
 
+    payload = info.invoice_payload or ""
+
+    # ── Tip payment ──────────────────────────────────────────────
+    if payload.startswith("tip:"):
+        await _handle_tip_payment(message, session, db, info, lang)
+        return
+
+    # ── Standard 18+ chat payment ────────────────────────────────
+    # Telegram may resend an update — never record the same charge twice.
+    if info.telegram_payment_charge_id:
+        duplicate = await session.scalar(
+            select(Payment.id).where(
+                Payment.charge_id == info.telegram_payment_charge_id
+            )
+        )
+        if duplicate is not None:
+            return
+
     user = await get_or_create_user(session, message.from_user)
     parsed = payments.parse_payload(info.invoice_payload)
-    host_hint = parsed[1] if parsed is not None else 0
+    language = parsed[1] if parsed is not None else (user.language or "en")
+    host_hint = parsed[2] if parsed is not None else 0
+
+    # Paid while already chatting? Give the value back instead of searching.
+    if await matching.get_active_chat(session, user.id) is not None:
+        user.credits += info.total_amount
+        await session.commit()
+        await payments.record_payment(
+            session,
+            user_db_id=user.id,
+            payload=info.invoice_payload,
+            charge_id=info.telegram_payment_charge_id,
+            stars=info.total_amount,
+            status=PAYMENT_CREDITED,
+            note="paid while in chat",
+        )
+        await message.answer(
+            t(lang, "pay.auto_credited", stars=info.total_amount, balance=user.credits)
+        )
+        return
 
     payment = await payments.record_payment(
         session,
@@ -244,7 +424,7 @@ async def on_successful_payment(
             lang,
             "adult.payment_received",
             stars=info.total_amount,
-            language=(user.language or "en").upper(),
+            language=language.upper(),
         )
     )
     spawn(
@@ -252,12 +432,64 @@ async def on_successful_payment(
             message.bot,
             db,
             guy_telegram_id=user.telegram_id,
-            language=user.language or "en",
+            language=language,
             payment_id=payment.id,
             preferred_host_telegram_id=host_hint or None,
         ),
         name=f"search-{user.telegram_id}",
     )
+
+
+async def _handle_tip_payment(
+    message: Message, session, db: Database, info, lang: str
+) -> None:
+    """Handle a successful tip Stars payment."""
+    from handlers.start import get_or_create_user
+
+    user = await get_or_create_user(session, message.from_user)
+    chat = await matching.get_active_chat(session, user.id)
+    if chat is None or chat.chat_type != CHAT_ADULT:
+        # Not in an adult chat — credit the amount back.
+        user.credits += info.total_amount
+        await session.commit()
+        await message.answer(
+            t(lang, "pay.auto_credited", stars=info.total_amount, balance=user.credits)
+        )
+        return
+
+    # Determine who is the receiver (the girl/host).
+    receiver_db_id = chat.girl_id if chat.guy_id == user.id else chat.guy_id
+    receiver = await session.get(User, receiver_db_id) if receiver_db_id else None
+    if receiver is None:
+        user.credits += info.total_amount
+        await session.commit()
+        await message.answer(
+            t(lang, "pay.auto_credited", stars=info.total_amount, balance=user.credits)
+        )
+        return
+
+    stars = info.total_amount
+    net = int(stars * 0.9)
+    fee = stars - net
+
+    tip = Tip(
+        sender_id=user.id,
+        receiver_id=receiver.id,
+        chat_id=chat.id,
+        stars=stars,
+        fee=fee,
+        net=net,
+    )
+    session.add(tip)
+    await session.commit()
+
+    receiver_lang = receiver.ui_language or "en"
+    await notify(
+        message.bot,
+        receiver.telegram_id,
+        t(receiver_lang, "tip.received", stars=stars, net=net),
+    )
+    await message.answer(t(lang, "tip.sent", stars=stars, net=net))
 
 
 # --------------------------------------------------------------- host offers
@@ -299,7 +531,7 @@ async def cb_offer(callback: CallbackQuery, session, lang: str) -> None:
 # ------------------------------------------------------------- "chat again"
 @router.callback_query(F.data.startswith("again:"))
 async def cb_chat_again(
-    callback: CallbackQuery, session, db: Database, lang: str
+    callback: CallbackQuery, session, state: FSMContext, db: Database, lang: str
 ) -> None:
     from handlers.start import get_or_create_user
 
@@ -322,17 +554,20 @@ async def cb_chat_again(
         await callback.answer(t(lang, "adult.host_busy"), show_alert=True)
         return
 
+    price = runtime.get_int("adult_price_stars")
+    await state.update_data(adult_language=host.language or "en", adult_host=host_tg)
     await callback.answer()
-    await _charge_or_invoice(
-        callback.bot,
-        callback.message,
-        session,
-        db,
-        user,
-        runtime.get_int("adult_price_stars"),
-        host.language,
-        lang,
-        preferred_host=host_tg,
+    await callback.message.answer(
+        t(
+            lang,
+            "adult.confirm",
+            language=LANGUAGES.get(host.language, (host.language or "en").upper()),
+            price=price,
+            credits=user.credits,
+            minutes=runtime.get_int("session_minutes"),
+            online=await stats.girls_available_count(session, host.language),
+        ),
+        reply_markup=adult_pay_keyboard(lang, price, user.credits >= price),
     )
 
 
@@ -384,5 +619,60 @@ async def cb_refund_credit(
         await callback.message.answer(t(lang, "pay.credit_added"))
     else:
         await callback.answer(t(lang, "pay.already_settled"), show_alert=True)
+
+
+# ------------------------------------------------------------------ tip system
+@router.message(Command("tip"))
+async def cmd_tip(message: Message, session, lang: str) -> None:
+    """Show tip options during an active adult chat."""
+    user = await matching.get_user(session, message.from_user.id)
+    if user is None:
+        await message.answer(t(lang, "normal.need_start"))
+        return
+    chat = await matching.get_active_chat(session, user.id)
+    if chat is None or chat.chat_type != CHAT_ADULT:
+        await message.answer(t(lang, "tip.no_chat"))
+        return
+    await message.answer(t(lang, "tip.menu"), reply_markup=tip_amount_keyboard())
+
+
+@router.callback_query(F.data.startswith("tip:amount:"))
+async def cb_tip_amount(callback: CallbackQuery, session, lang: str) -> None:
+    """User chose a tip amount — send Stars invoice for tip."""
+    try:
+        amount = int((callback.data or "").split(":", 2)[-1])
+    except (IndexError, ValueError):
+        await callback.answer(t(lang, "adult.bad_request"), show_alert=True)
+        return
+
+    net = int(amount * 0.9)  # 90% to the girl
+    await callback.answer()
+    await callback.message.answer_invoice(
+        title=t(lang, "tip.send_title"),
+        description=t(lang, "tip.chose", amount=amount, net=net),
+        payload=f"tip:{amount}:{uuid.uuid4().hex[:8]}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=t(lang, "tip.send_title"), amount=amount)],
+    )
+
+
+@router.callback_query(F.data == "tip:menu")
+async def cb_tip_menu(callback: CallbackQuery, session, lang: str) -> None:
+    """Show tip amount options."""
+    user = await matching.get_user(session, callback.from_user.id)
+    if user is None:
+        await callback.answer(t(lang, "normal.need_start"), show_alert=True)
+        return
+    chat = await matching.get_active_chat(session, user.id)
+    if chat is None or chat.chat_type != CHAT_ADULT:
+        await callback.answer(t(lang, "tip.no_chat"), show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer(t(lang, "tip.menu"), reply_markup=tip_amount_keyboard())
+
+
+# The successful_payment handler is merged above (on_successful_payment).
+# End of tip system.
 
 

@@ -3,6 +3,12 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
+class Onboarding(StatesGroup):
+    """Signup: Terms → Role → DOB → Language → Home."""
+    waiting_dob = State()
+    waiting_language = State()
+
+
 class AgeGate(StatesGroup):
     waiting_dob = State()
 
@@ -34,3 +40,15 @@ class LookupFlow(StatesGroup):
 
 class DirectMessage(StatesGroup):
     waiting_text = State()
+
+
+class RedeemFlow(StatesGroup):
+    waiting_code = State()
+
+
+class RedeemCreate(StatesGroup):
+    waiting_spec = State()
+
+
+class CreditsFlow(StatesGroup):
+    waiting_amount = State()
