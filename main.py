@@ -22,18 +22,18 @@ from database import Database
 from handlers import (
     admin,
     adult_chat,
-    chat_control,
+    chat,
     gate,
     girl,
-    normal_chat,
     rating,
     redeem,
     referral,
-    relay,
     report,
     start,
 )
-from middlewares import AccessMiddleware, DatabaseMiddleware, MembershipMiddleware
+from middlewares import AccessMiddleware, DatabaseMiddleware
+from middlewares.force_join import ForceJoinMiddleware
+from middlewares.relay import RelayMiddleware
 from services import admin_ops, sessions, tasks
 from services.notify import notify
 from services.settings import runtime
@@ -146,7 +146,11 @@ async def build_app(*, with_background: bool = True):
     # Outer middlewares run before any router filter.
     dp.update.outer_middleware(DatabaseMiddleware(db))
     dp.update.outer_middleware(AccessMiddleware())
-    dp.update.outer_middleware(MembershipMiddleware())
+    dp.message.outer_middleware(ForceJoinMiddleware())
+    dp.callback_query.outer_middleware(ForceJoinMiddleware())
+
+    # Inner middlewares run after routing but before handlers.
+    dp.message.middleware(RelayMiddleware())
 
     # Admin router first (filtered to admin ids); catch-all relay last.
     dp.include_routers(
@@ -156,12 +160,10 @@ async def build_app(*, with_background: bool = True):
         girl.router,
         referral.router,
         redeem.router,
-        chat_control.router,
-        normal_chat.router,
+        chat.router,
         adult_chat.router,
         rating.router,
         report.router,
-        relay.router,
     )
 
     async with db.session() as session:
