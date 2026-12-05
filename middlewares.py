@@ -7,20 +7,21 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     CallbackQuery,
+    InlineKeyboardMarkup,
     Message,
     PreCheckoutQuery,
     TelegramObject,
     User,
 )
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select
 
 from config import is_admin
 from database import Database
-from keyboards import join_gate_keyboard
 from models import User as UserModel, utcnow
-from services import membership
 from services.i18n import normalize, t
 from services.settings import runtime
 
@@ -128,7 +129,8 @@ class MembershipMiddleware(BaseMiddleware):
         if bot is None or user is None or user.is_bot:
             return await handler(event, data)
 
-        if is_admin(user.id) or not membership.enabled():
+        # Admin bypass — no channel check required.
+        if is_admin(user.id):
             return await handler(event, data)
 
         # Never block the gate button or a payment that is already in flight.
@@ -139,20 +141,34 @@ class MembershipMiddleware(BaseMiddleware):
         if isinstance(event, Message) and event.successful_payment is not None:
             return await handler(event, data)
 
-        ok = await membership.is_member(bot, user.id)
-        if ok is False:
-            await _send_join_prompt(event, data.get("lang") or "en")
+        # Direct channel membership check against @hiddenchatlk.
+        try:
+            member = await bot.get_chat_member(
+                chat_id="@hiddenchatlk", user_id=user.id
+            )
+            status = str(member.status)
+            if status in ("left", "kicked"):
+                await _send_join_prompt(event)
+                return None
+        except TelegramBadRequest:
+            # Bot is not an admin of the channel — block the user.
+            await _send_join_prompt(event)
             return None
+
         return await handler(event, data)
 
 
-async def _send_join_prompt(event: TelegramObject, lang: str) -> None:
-    text = t(lang, "gate.text", channel=membership.channel_ref())
-    markup = join_gate_keyboard(lang, membership.channel_url())
+async def _send_join_prompt(event: TelegramObject) -> None:
+    """Send the hardcoded Sinhala channel-join prompt."""
+    text = "🚨 බොට් එක භාවිතා කිරීමට පෙර අපගේ චැනල් එකට Join වන්න!"
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📢 Join Channel", url="https://t.me/hiddenchatlk")
+    markup: InlineKeyboardMarkup = builder.as_markup()
 
     if isinstance(event, Message):
         await event.answer(text, reply_markup=markup)
     elif isinstance(event, CallbackQuery):
-        await event.answer(t(lang, "gate.not_yet"), show_alert=True)
+        await event.answer(text[:100], show_alert=True)
         with contextlib.suppress(Exception):
             await event.message.answer(text, reply_markup=markup)
