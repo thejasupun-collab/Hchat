@@ -146,11 +146,12 @@ async def build_app(*, with_background: bool = True):
     # Outer middlewares run before any router filter.
     dp.update.outer_middleware(DatabaseMiddleware(db))
     dp.update.outer_middleware(AccessMiddleware())
+    # Force-join first, then relay: relay must be OUTER so it catches every
+    # message type (photo/video/voice/sticker), and it only runs when the
+    # force-join gate let the update through.
     dp.message.outer_middleware(ForceJoinMiddleware())
+    dp.message.outer_middleware(RelayMiddleware())
     dp.callback_query.outer_middleware(ForceJoinMiddleware())
-
-    # Inner middlewares run after routing but before handlers.
-    dp.message.middleware(RelayMiddleware())
 
     # Admin router first (filtered to admin ids); catch-all relay last.
     dp.include_routers(

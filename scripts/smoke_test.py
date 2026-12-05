@@ -28,7 +28,9 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from config import env_seeds  # noqa: E402
 from database import Database  # noqa: E402
-from handlers import normal_chat, rating, relay  # noqa: E402
+from handlers import chat as chat_handlers  # noqa: E402
+from handlers import rating  # noqa: E402
+from middlewares.relay import RelayMiddleware  # noqa: E402
 from models import (  # noqa: E402
     CHAT_ADULT,
     CHAT_NORMAL,
@@ -109,6 +111,13 @@ def check(label: str, condition: bool) -> None:
     print(f"{'PASS' if condition else 'FAIL'} · {label}")
     if not condition:
         raise SystemExit(1)
+
+
+class _FakeState:
+    """Minimal FSMContext stand-in for direct handler calls in this test."""
+
+    async def clear(self) -> None:
+        return None
 
 
 async def run() -> None:
@@ -249,6 +258,13 @@ async def run() -> None:
     )
 
     # ---------------------------------------------------------------- stats view
+    # Ending a chat sends girls offline (the "Stay Online" feature), so bring
+    # the host back online before asserting the entry-screen counters.
+    async with db.session() as session:
+        host_row = await matching.get_user(session, 600)
+        host_row.is_online = True
+        host_row.status = STATUS_AVAILABLE
+        await session.commit()
     async with db.session() as session:
         snapshot = await stats.entry_snapshot(session, guy_row)
     check(
@@ -268,8 +284,8 @@ async def run() -> None:
 
     async with db.session() as session:
         alice = await matching.get_user(session, 700)
-        first = await normal_chat.start_normal_search(bot, session, db, alice, "en")
-        again = await normal_chat.start_normal_search(bot, session, db, alice, "en")
+        first = await chat_handlers.start_normal_search(bot, session, db, alice, "en")
+        again = await chat_handlers.start_normal_search(bot, session, db, alice, "en")
         queued = int(await session.scalar(select(func.count(MatchQueue.id))) or 0)
     check(
         "normal: lone waiter queued exactly once",
@@ -278,7 +294,7 @@ async def run() -> None:
 
     async with db.session() as session:
         bob = await matching.get_user(session, 701)
-        matched = await normal_chat.start_normal_search(bot, session, db, bob, "en")
+        matched = await chat_handlers.start_normal_search(bot, session, db, bob, "en")
         queued = int(await session.scalar(select(func.count(MatchQueue.id))) or 0)
         active = await matching.get_active_chat(session, bob_id)
         alice_chat = await matching.get_active_chat(session, alice_id)
@@ -299,12 +315,12 @@ async def run() -> None:
     # Same thing again, but through the real "Normal Chat" button callback —
     # this is the exact flow two accounts use on the menu.
     async with db.session() as session:
-        await normal_chat.cb_normal_chat(
-            callback("chat:normal", 702), session, db, "en"
+        await chat_handlers.cb_normal_chat(
+            callback("chat:normal", 702), session, _FakeState(), db, "en"
         )
     async with db.session() as session:
-        await normal_chat.cb_normal_chat(
-            callback("chat:normal", 703), session, db, "en"
+        await chat_handlers.cb_normal_chat(
+            callback("chat:normal", 703), session, _FakeState(), db, "en"
         )
         carol = await matching.get_user(session, 702)
         dave = await matching.get_user(session, 703)
@@ -329,8 +345,17 @@ async def run() -> None:
         text="hi there",
     )
     hello.as_(bot)
+
+    async def _noop_handler(event, data):  # pragma: no cover - placeholder
+        return None
+
     async with db.session() as session:
-        await relay.relay_message(hello, session, db, "en")
+        carol_row = await matching.get_user(session, 702)
+        await RelayMiddleware()(
+            _noop_handler,
+            hello,
+            {"session": session, "bot": bot, "user_row": carol_row},
+        )
     check(
         "normal: message relayed to partner",
         ("CopyMessage", 703) in bot.session.calls,

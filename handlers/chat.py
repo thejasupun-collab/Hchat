@@ -101,6 +101,10 @@ async def _retry_search(bot: Bot, db: Database, user: User, lang: str) -> None:
             await notify(bot, user.telegram_id, t(lang, "normal.retrying"))
 
 
+# Public alias kept for scripts/smoke_test.py and any external callers.
+start_normal_search = _try_match
+
+
 # ------------------------------------------------------------------ Normal Chat
 @router.callback_query(F.data == "chat:normal")
 async def cb_normal_chat(

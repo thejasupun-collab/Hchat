@@ -149,7 +149,7 @@
   "adult.already_searching": "⏳ ඔයාගේ payment එකක් දැනටමත් process වෙනවා — search එක ඉවර වෙනකන් ඉන්න.",
 
   "menu.set_price": "💲 මිලක් නියම කරන්න",
-  "earn.price_prompt": "💲 <b>ඔයාගේ මිල නියම කරන්න</b>\n\nදැන්: <b>{current}</b> ⭐\nඑක session එකකට ගන්න Stars ප්‍රමාණය එවන්න.\n\n/cancel දැනට තියෙන මිල තියාගන්න.",
+  "earn.price_prompt": "💲 <b>ඔයාගේ මිල නියම කරන්න</b>\n\nදැන්: <b>{current}</b> ⭐\nඑක session එකකට ගන්න Stars ප්‍රමාණය එවන්න.\n\n<b>Tip:</b> 🇱🇰 Sinhala = LKR ⭐ | 🇬🇧 English = USD ⭐\n/cancel දැනට තියෙන මිල තියාගන්න.",
   "earn.price_saved": "✅ මිල <b>{price}</b> ⭐ විදිහට set කළා.",
   "earn.price_bad": "❌ වැරදි අංකයක්. අංකයක් එවන්න (උදා: 100).",
 

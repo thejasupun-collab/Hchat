@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 
 from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram.filters import BaseFilter, Command
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select
 
@@ -31,6 +31,18 @@ router = Router(name="girl")
 
 # Track which girls are in "set price" mode.
 _setting_price: set[int] = set()
+
+
+class _PriceInputFilter(BaseFilter):
+    """Match only while the sender is actively setting a price.
+
+    A bare ``F.text`` catch-all would shadow every later text handler
+    (the adult DOB gate, redeem codes, report reasons, …), which broke the
+    18+ flow. This filter keeps the price input scoped to price mode only.
+    """
+
+    async def __call__(self, message: Message) -> bool:
+        return message.from_user is not None and message.from_user.id in _setting_price
 
 
 async def _earned(session, user_id: int, status: str) -> int:
@@ -215,11 +227,9 @@ async def cb_set_price(callback: CallbackQuery, session, lang: str) -> None:
     )
 
 
-@router.message(F.text, F.from_user)
+@router.message(_PriceInputFilter(), F.text)
 async def handle_price_input(message: Message, session, lang: str) -> None:
     """Catch price input: a girl sent a number after tapping 'Set Price'."""
-    if message.from_user.id not in _setting_price:
-        return  # Not in price-setting mode — let relay handle it
     text = (message.text or "").strip()
     if not text.isdigit():
         return

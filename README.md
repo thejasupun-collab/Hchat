@@ -53,8 +53,9 @@ services/
   offers.py           in-memory offer tokens
   tasks.py            background task registry (cancelled on shutdown)
   notify.py           safe send helpers
-handlers/             start, girl, referral, redeem, gate, normal_chat,
-                      adult_chat, chat_control, rating, report, admin, relay
+middlewares/          database/access, force_join (outer), relay (outer)
+handlers/             start, girl, referral, redeem, gate, chat,
+                      adult_chat, rating, report, admin
 deploy/hchat.service  systemd unit (auto restart, SIGINT aware)
 ```
 
